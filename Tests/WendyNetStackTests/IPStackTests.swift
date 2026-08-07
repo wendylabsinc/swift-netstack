@@ -13,6 +13,7 @@ private func makeTCPPacket(
     sequenceNumber: UInt32,
     acknowledgmentNumber: UInt32,
     flags: TCPFlags,
+    window: UInt16 = 65535,
     payload: [UInt8] = []
 ) -> [UInt8] {
     var header = TCPHeader(
@@ -22,6 +23,7 @@ private func makeTCPPacket(
         acknowledgmentNumber: TCPSequenceNumber(acknowledgmentNumber)
     )
     header.flags = flags
+    header.window = window
     let tcpBytes = header.serialize(payload: payload, sourceAddress: sourceAddress, destinationAddress: destinationAddress)
     let ipHeader = IPv4Header(totalLength: UInt16(20 + tcpBytes.count), ttl: 64, protocolNumber: 6, sourceAddress: sourceAddress, destinationAddress: destinationAddress)
     return ipHeader.serialize(payloadLength: tcpBytes.count) + tcpBytes
@@ -41,6 +43,63 @@ private func makeUDPPacket(
     )
     let ipHeader = IPv4Header(totalLength: UInt16(20 + udpBytes.count), ttl: 64, protocolNumber: 17, sourceAddress: sourceAddress, destinationAddress: destinationAddress)
     return ipHeader.serialize(payloadLength: udpBytes.count) + udpBytes
+}
+
+/// Verifies a full IP+TCP packet's *TCP* checksum against the RFC 793 §3.1
+/// pseudo-header, independently of the stack's own (private) verifier — the
+/// only way to prove from outside that a packet `IPStack` produced is
+/// genuinely wire-valid and not merely well-shaped. `IPv4Header.parse`
+/// already covers the IP header's own checksum.
+private func tcpChecksumIsValid(_ packet: [UInt8]) -> Bool {
+    let segment = Array(packet.dropFirst(20))
+    var sum: UInt32 = 0
+    sum += UInt32(packet[12]) << 8 | UInt32(packet[13])
+    sum += UInt32(packet[14]) << 8 | UInt32(packet[15])
+    sum += UInt32(packet[16]) << 8 | UInt32(packet[17])
+    sum += UInt32(packet[18]) << 8 | UInt32(packet[19])
+    sum += 6  // zero byte + protocol number
+    sum += UInt32(segment.count)
+
+    var i = 0
+    while i + 1 < segment.count {
+        sum += UInt32(segment[i]) << 8 | UInt32(segment[i + 1])
+        i += 2
+    }
+    if i < segment.count {
+        sum += UInt32(segment[i]) << 8
+    }
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    return sum == 0xFFFF
+}
+
+/// Drives `stack` through a full inbound handshake from
+/// `10.0.0.1:5000` to `10.0.0.2:80`, returning this side's chosen ISS.
+private func completeInboundHandshake(on stack: IPStack) async throws -> TCPSequenceNumber {
+    let synPacket = makeTCPPacket(
+        sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
+        destinationAddress: (10, 0, 0, 2), destinationPort: 80,
+        sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
+    )
+    let synResponses = await stack.receive(synPacket)
+    let synAck = try Array(synResponses[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
+    let iss = synAck.sequenceNumber
+
+    let ackPacket = makeTCPPacket(
+        sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
+        destinationAddress: (10, 0, 0, 2), destinationPort: 80,
+        sequenceNumber: 501, acknowledgmentNumber: (iss + 1).rawValue, flags: [.ack]
+    )
+    _ = await stack.receive(ackPacket)
+    return iss
+}
+
+/// The payload bytes of a full IP+TCP packet, sliced past both headers.
+private func tcpPayload(of packet: [UInt8]) -> [UInt8] {
+    let segment = Array(packet.dropFirst(20))
+    let headerLength = Int(segment[12] >> 4) * 4
+    return headerLength < segment.count ? Array(segment[headerLength...]) : []
 }
 
 /// A tiny actor used purely as a thread-safe recorder for handler
@@ -229,6 +288,79 @@ private actor CallRecorder<Value: Sendable> {
 
         #expect(await recorder.count == 1)
         #expect(await recorder.values[0] == [0xDE, 0xAD, 0xBE, 0xEF])
+    }
+
+    @Test func `a write on a connection IPStack created produces a real serialized IP+TCP data packet`() async throws {
+        // Before this, `IPStack` could accept, buffer and ACK inbound data
+        // but could not send a single byte of application data: `write()`'s
+        // `[TCPOutboundSegment]` had no path to an IP packet at all, and
+        // `sendUDP` was the only outbound builder in the type.
+        let stack = IPStack()
+        let recorder = CallRecorder<TCPConnection>()
+        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+
+        let iss = try await completeInboundHandshake(on: stack)
+        let connection = await recorder.values[0]
+        #expect(await connection.state == .established)
+
+        let packets = await stack.sendTCP([0xC0, 0xFF, 0xEE], on: connection)
+        #expect(packets.count == 1)
+
+        // A full, valid IPv4 packet: `parse` validates the header checksum.
+        let ip = try packets[0].withSpan { span in try IPv4Header.parse(span) }
+        #expect(ip.protocolNumber == 6)
+        #expect(ip.sourceAddress == (10, 0, 0, 2))  // us
+        #expect(ip.destinationAddress == (10, 0, 0, 1))  // the peer
+        #expect(Int(ip.totalLength) == packets[0].count)
+
+        // ...carrying a valid TCP segment, addressed and sequenced correctly.
+        let tcp = try Array(packets[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
+        #expect(tcp.sourcePort == 80)
+        #expect(tcp.destinationPort == 5000)
+        #expect(tcp.flags.contains(.ack))
+        #expect(tcp.sequenceNumber == iss + 1)
+        #expect(tcp.acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(tcpPayload(of: packets[0]) == [0xC0, 0xFF, 0xEE])
+
+        // ...with a genuinely correct TCP checksum over the pseudo-header,
+        // which is the part only `IPStack` has the addresses to compute.
+        #expect(tcpChecksumIsValid(packets[0]))
+    }
+
+    @Test func `a retransmission triggered by an inbound segment actually leaves the stack`() async throws {
+        // `handleInboundTCP` used to wrap only `receive`'s control-segment
+        // return value, never calling `drainPendingOutbound()` -- so every
+        // fast retransmit, RTO retransmit and window-reopened flush
+        // generated as a side effect of an inbound ACK was stranded inside
+        // the connection forever.
+        let stack = IPStack()
+        let recorder = CallRecorder<TCPConnection>()
+        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+
+        let iss = try await completeInboundHandshake(on: stack)
+        let connection = await recorder.values[0]
+        _ = await stack.sendTCP([0x01, 0x02, 0x03], on: connection)
+
+        // Three duplicate ACKs, none of them advancing SND.UNA: RFC 5681
+        // §3.2's fast-retransmit trigger fires on the third.
+        var retransmitted: [[UInt8]] = []
+        for _ in 0..<3 {
+            let dupAck = makeTCPPacket(
+                sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
+                destinationAddress: (10, 0, 0, 2), destinationPort: 80,
+                sequenceNumber: 501, acknowledgmentNumber: (iss + 1).rawValue, flags: [.ack]
+            )
+            retransmitted += await stack.receive(dupAck)
+        }
+
+        #expect(retransmitted.count == 1)
+        #expect(tcpPayload(of: retransmitted[0]) == [0x01, 0x02, 0x03])
+        #expect(tcpChecksumIsValid(retransmitted[0]))
+
+        // And the RTO path reaches the wire too, via the timer hook.
+        let onTimeout = await stack.advanceTime(by: .seconds(5), on: connection)
+        #expect(onTimeout.count == 1)
+        #expect(tcpPayload(of: onTimeout[0]) == [0x01, 0x02, 0x03])
     }
 
     @Test func `a malformed truncated packet is silently dropped without throwing or firing any handler`() async throws {

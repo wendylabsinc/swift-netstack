@@ -11,6 +11,14 @@
 /// UDP datagram handler, and wraps whatever response segments come back into
 /// full outbound IP packets.
 ///
+/// Traffic this stack originates rather than answers — application data,
+/// a close, and the retransmissions a real timer drives — goes out through
+/// `sendTCP(_:on:)`, `closeTCP(on:)` and `advanceTime(by:on:)`, each taking
+/// a `TCPConnection` this stack handed to an `onNewTCPConnection(_:)`
+/// handler and returning the same `[[UInt8]]` of ready-to-transmit IP
+/// packets that `receive(_:)` does. `TCPConnection` itself has no IP-address
+/// identity, so those addresses can only come from here.
+///
 /// This stack's whole purpose (per the design doc) is terminating inbound
 /// connections that the OS's packet-tunnel routing has already addressed to
 /// a mesh virtual IP — there is no shared multi-listener model to gate
@@ -240,29 +248,109 @@ public actor IPStack {
             return []
         }
 
+        // `receive(_:payload:)`'s own return value carries only payload-free
+        // control segments (ACK/SYN-ACK/RST). Processing an inbound segment
+        // can *also* generate real data segments as a side effect — a
+        // retransmission, a fast retransmit, previously-buffered `write()`
+        // data that a newly-reopened window finally admits, or the FIN of a
+        // close that was waiting on that window — and those are queued for
+        // `drainPendingOutbound()` instead, since they carry payload bytes a
+        // bare `TCPHeader` has no field for. Draining them here is what
+        // makes them actually leave this stack; without it every one of them
+        // was stranded inside the connection forever.
         let responseHeaders = await connection.receive(tcpHeader, payload: tcpPayload)
-        guard !responseHeaders.isEmpty else { return [] }
+        var outbound = responseHeaders.map { TCPOutboundSegment(header: $0, payload: []) }
+        outbound += await connection.drainPendingOutbound()
 
-        // Every response `TCPConnection.receive(_:payload:)` returns already
-        // has its own source/destination *ports* swapped relative to the
-        // inbound segment (it builds replies from `segment.destinationPort`/
-        // `segment.sourcePort`) — but `TCPConnection` has no IP-address
-        // fields at all, so the reply's *addresses* have to be swapped here:
-        // the reply's source address is the inbound packet's destination
-        // address, and vice versa.
-        let replySourceAddress = ipHeader.destinationAddress
-        let replyDestinationAddress = ipHeader.sourceAddress
+        return packets(for: outbound, on: key)
+    }
 
-        return responseHeaders.map { header in
-            let tcpBytes = header.serialize(payload: [], sourceAddress: replySourceAddress, destinationAddress: replyDestinationAddress)
-            let ipReply = IPv4Header(
+    /// Writes `data` to `connection` (previously handed to a handler
+    /// installed via `onNewTCPConnection(_:)`) and returns the full outbound
+    /// IP+TCP packets carrying it, ready for the caller's
+    /// `packetFlow.writePackets` equivalent.
+    ///
+    /// Returns `[]` for a connection this stack doesn't own — there is no
+    /// 4-tuple to address the packets with, and this stack deliberately has
+    /// no way to invent one (it only ever terminates connections that
+    /// arrived addressed to it).
+    public func sendTCP(_ data: [UInt8], on connection: TCPConnection) async -> [[UInt8]] {
+        guard let key = fourTuple(for: connection) else { return [] }
+        var segments = await connection.write(data)
+        segments += await connection.drainPendingOutbound()
+        return packets(for: segments, on: key)
+    }
+
+    /// Closes `connection` (RFC 793 §3.5's CLOSE) and returns the resulting
+    /// outbound packets. The FIN may not be among them: if the send window
+    /// can't yet admit everything `write()` accepted, `TCPConnection` holds
+    /// the close pending and releases the FIN once a later inbound ACK
+    /// drains the buffer — at which point it comes out of `receive(_:)` (or
+    /// `outboundPackets(for:)`) like any other side-effect segment.
+    public func closeTCP(on connection: TCPConnection) async -> [[UInt8]] {
+        guard let key = fourTuple(for: connection) else { return [] }
+        var segments = (await connection.close()).map { TCPOutboundSegment(header: $0, payload: []) }
+        segments += await connection.drainPendingOutbound()
+        return packets(for: segments, on: key)
+    }
+
+    /// Advances `connection`'s notion of elapsed time — the hook a caller's
+    /// real timer drives — and returns whatever that produces as outbound
+    /// packets: a retransmission of the oldest unacknowledged segment
+    /// (RFC 6298 §5.4), or nothing at all if nothing is overdue.
+    public func advanceTime(by duration: Duration, on connection: TCPConnection) async -> [[UInt8]] {
+        guard let key = fourTuple(for: connection) else { return [] }
+        var segments = await connection.advanceTime(by: duration)
+        segments += await connection.drainPendingOutbound()
+        return packets(for: segments, on: key)
+    }
+
+    /// Serializes whatever `connection` currently has queued as a side
+    /// effect of earlier processing, without driving it further. Rarely
+    /// needed — `receive(_:)`, `sendTCP(_:on:)`, `closeTCP(on:)` and
+    /// `advanceTime(by:on:)` all drain as they go — but available for a
+    /// caller that reaches a `TCPConnection`'s own API directly.
+    public func outboundPackets(for connection: TCPConnection) async -> [[UInt8]] {
+        guard let key = fourTuple(for: connection) else { return [] }
+        return packets(for: await connection.drainPendingOutbound(), on: key)
+    }
+
+    /// The 4-tuple `connection` is filed under, or `nil` if this stack
+    /// doesn't own it. Identity comparison (`===`) is exact here:
+    /// `TCPConnection` is an actor, and every entry in `connections` was
+    /// created by this stack itself.
+    private func fourTuple(for connection: TCPConnection) -> FourTuple? {
+        connections.first { $0.value === connection }?.key
+    }
+
+    /// Wraps `segments` into full outbound IP+TCP packets for the connection
+    /// filed under `key`.
+    ///
+    /// Every header `TCPConnection` produces already has its source/
+    /// destination *ports* swapped relative to the inbound direction (replies
+    /// are built from `segment.destinationPort`/`segment.sourcePort`, and
+    /// data segments from the `localPort`/`remotePort` learned the same way)
+    /// — but `TCPConnection` has no IP-address fields at all, so the
+    /// *addresses* have to come from here: outbound source is the 4-tuple's
+    /// destination address (i.e. this stack's own), and vice versa.
+    private func packets(for segments: [TCPOutboundSegment], on key: FourTuple) -> [[UInt8]] {
+        let sourceAddress = key.destinationAddress
+        let destinationAddress = key.sourceAddress
+
+        return segments.map { segment in
+            let tcpBytes = segment.header.serialize(
+                payload: segment.payload,
+                sourceAddress: sourceAddress,
+                destinationAddress: destinationAddress
+            )
+            let ipHeader = IPv4Header(
                 totalLength: UInt16(20 + tcpBytes.count),
                 ttl: 64,
                 protocolNumber: 6,
-                sourceAddress: replySourceAddress,
-                destinationAddress: replyDestinationAddress
+                sourceAddress: sourceAddress,
+                destinationAddress: destinationAddress
             )
-            return ipReply.serialize(payloadLength: tcpBytes.count) + tcpBytes
+            return ipHeader.serialize(payloadLength: tcpBytes.count) + tcpBytes
         }
     }
 
