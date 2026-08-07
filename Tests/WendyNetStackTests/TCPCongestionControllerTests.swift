@@ -29,9 +29,9 @@ import Testing
     @Test func `third duplicate ack triggers fast retransmit and halves cwnd`() {
         var controller = TCPCongestionController(senderMaximumSegmentSize: smss)
         controller.forceCongestionAvoidance(cwnd: 20 * smss, ssthresh: 10 * smss)
-        controller.onDuplicateAck()
-        controller.onDuplicateAck()
-        let triggered = controller.onDuplicateAck()
+        controller.onDuplicateAck(flightSize: 20 * smss)
+        controller.onDuplicateAck(flightSize: 20 * smss)
+        let triggered = controller.onDuplicateAck(flightSize: 20 * smss)
         #expect(triggered == true)  // signals the caller to retransmit the missing segment
         #expect(controller.congestionWindow < 20 * smss)
     }
@@ -39,8 +39,21 @@ import Testing
     @Test func `retransmission timeout resets to slow start with halved ssthresh`() {
         var controller = TCPCongestionController(senderMaximumSegmentSize: smss)
         controller.forceCongestionAvoidance(cwnd: 20 * smss, ssthresh: 10 * smss)
-        controller.onRetransmissionTimeout(senderMaximumSegmentSize: smss)
+        controller.onRetransmissionTimeout(senderMaximumSegmentSize: smss, flightSize: 20 * smss)
         #expect(controller.congestionWindow == smss)
         #expect(controller.slowStartThreshold <= 10 * smss)
+    }
+
+    @Test func `ssthresh is computed from the caller's real flightSize, not cwnd`() {
+        // Regression test for the FlightSize-vs-cwnd substitution RFC 5681
+        // §3.1 calls "an easy mistake to make": a caller whose real
+        // bytes-in-flight is far below cwnd (e.g. application-limited) must
+        // get an ssthresh derived from that real, smaller flightSize.
+        var controller = TCPCongestionController(senderMaximumSegmentSize: smss)
+        controller.forceCongestionAvoidance(cwnd: 20 * smss, ssthresh: 10 * smss)
+        controller.onRetransmissionTimeout(senderMaximumSegmentSize: smss, flightSize: 4 * smss)
+        // max(flightSize/2, 2*SMSS) = max(2*smss, 2*smss) = 2*smss, far below
+        // what max(cwnd/2, 2*SMSS) = 10*smss would have produced.
+        #expect(controller.slowStartThreshold == 2 * smss)
     }
 }

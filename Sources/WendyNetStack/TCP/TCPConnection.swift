@@ -69,16 +69,129 @@ public actor TCPConnection {
     /// handed to the application via `read()`.
     private var readQueue: [UInt8] = []
 
+    /// This connection's local and remote ports, learned from the inbound
+    /// SYN (RFC 793 §3.4) and needed to build outbound *data* segments
+    /// (`write()`'s segments, and any retransmission of them), which — unlike
+    /// the ACK/SYN-ACK/RST responses in `receiveWhileListening`/
+    /// `receiveWhileSynReceived`/`receiveWhileEstablished` — aren't built in
+    /// direct response to an inbound segment whose ports could just be
+    /// swapped. `0` until a SYN has been received (this stack only models
+    /// passive opens, so there's always exactly one SYN to learn them from).
+    private var localPort: UInt16 = 0
+    private var remotePort: UInt16 = 0
+
+    /// SND.UNA (RFC 793 §3.2): the oldest sequence number sent but not yet
+    /// acknowledged. `nil` until the handshake completes, at which point it
+    /// (like SND.NXT below) starts at `localISS + 1` — the SYN itself
+    /// occupies `localISS`.
+    private var sendUnacknowledged: TCPSequenceNumber?
+
+    /// SND.NXT (RFC 793 §3.2): the next sequence number this side will use
+    /// for new data. `nil` alongside `sendUnacknowledged`.
+    private var sendNext: TCPSequenceNumber?
+
+    /// The peer's most recently advertised receive window (RFC 793 §3.7),
+    /// in bytes. Starts at the largest unscaled 16-bit window
+    /// (`UInt16.max`) as a deliberately generous assumption before any
+    /// window has actually been observed from the peer — so that a
+    /// connection which hasn't yet exchanged any post-handshake ACK isn't
+    /// artificially blocked from sending. Updated from `segment.window` on
+    /// every inbound `.ack`-flagged segment once `.established` (see
+    /// `receiveWhileEstablished`). Window *scaling* (RFC 7323 §2.2) isn't
+    /// modeled — this task's window is exactly the wire's 16-bit value —
+    /// left to whichever later task adds it (the brief scopes this task to
+    /// RTO/congestion/SACK wiring, not window scaling).
+    private var receiverWindow: Int = Int(UInt16.max)
+
+    /// The negotiated (or, since this stack doesn't yet negotiate MSS,
+    /// default-assumed) sender maximum segment size, in bytes — the largest
+    /// chunk `write()` will ever put in one outbound segment, and the value
+    /// fed to `TCPCongestionController`'s SMSS-denominated formulas.
+    private let senderMaximumSegmentSize: Int
+
+    /// RFC 5681 Reno congestion control (Task 6), tracking `cwnd`/`ssthresh`
+    /// for this connection's send side.
+    private var congestionController: TCPCongestionController
+
+    /// RFC 6298 retransmission-timeout estimation (Task 5) for this
+    /// connection's send side.
+    private var retransmissionTimer = TCPRetransmissionTimer()
+
+    /// Segments sent but not yet fully acknowledged, oldest first (FIFO by
+    /// construction: `flushOutboundBuffer()` only ever appends to the end,
+    /// and acknowledgment/retransmission only ever removes/mutates from the
+    /// front). This is this side's authoritative record of `FlightSize`
+    /// (RFC 5681) — real bytes-in-flight, not an approximation from `cwnd`
+    /// — and of what bytes a retransmission actually needs to resend, since
+    /// `TCPHeader` carries no payload of its own.
+    private var retransmissionQueue: [OutstandingSegment] = []
+
+    /// Data handed to `write()` that didn't fit under the current send
+    /// window (`min(receiverWindow, cwnd)` minus bytes already in flight)
+    /// at the time it was written. Flushed opportunistically —
+    /// `flushOutboundBuffer()` is called both from `write()` itself and
+    /// from `processInboundAcknowledgment(_:payload:)` after an ACK frees up
+    /// window space — rather than requiring the caller to call `write()`
+    /// again with no new data just to notice the window reopened.
+    private var outboundBuffer: [UInt8] = []
+
+    /// Outbound data segments (retransmissions, or newly-flushed buffered
+    /// data) generated as a *side effect* of processing an inbound
+    /// acknowledgment inside `receive(_:payload:)`. Kept separate from
+    /// `receive(_:payload:)`'s own `[TCPHeader]` return value — which must
+    /// keep meaning exactly what it meant before this task (ACK/SYN-ACK/RST
+    /// control segments, payload-free by construction) for Task 7/8's tests
+    /// to keep passing unchanged — since these segments carry real payload
+    /// bytes that a bare `TCPHeader` has no field for. The caller drains
+    /// them with `drainPendingOutbound()`.
+    private var pendingOutboundSegments: [TCPOutboundSegment] = []
+
+    /// A segment this side sent that hasn't been fully acknowledged yet.
+    private struct OutstandingSegment {
+        /// This segment's first sequence number.
+        var sequenceStart: TCPSequenceNumber
+        /// The actual payload bytes, needed to rebuild the segment if it has
+        /// to be retransmitted.
+        var bytes: [UInt8]
+        /// Time elapsed (accumulated via `advanceTime(by:)`) since this
+        /// segment was last (re)sent. Compared against
+        /// `retransmissionTimer.currentRTO` to decide when it's overdue, and
+        /// — for whichever segment an ACK newly covers — read off as the RTT
+        /// sample, unless `wasRetransmitted` disqualifies it (Karn's
+        /// algorithm).
+        var timeSinceSend: Duration = .zero
+        /// Whether this exact segment has been retransmitted since it was
+        /// first sent. Per Karn's algorithm (RFC 6298 §2's discussion,
+        /// RFC 6298 §5's retransmission-ambiguity problem): once a segment
+        /// has been retransmitted, an ACK that later covers it can't be
+        /// unambiguously attributed to the original transmission or the
+        /// retransmission, so its `timeSinceSend` must never be fed to
+        /// `TCPRetransmissionTimer.recordRoundTrip(_:)` as an RTT sample.
+        var wasRetransmitted: Bool = false
+    }
+
     /// Creates a connection in `.listen` state (a passive open, RFC 793
     /// §3.5), ready to receive an inbound SYN.
     ///
-    /// - Parameter localISS: This side's initial send sequence number for
-    ///   the connection.
-    public init(localISS: TCPSequenceNumber) {
+    /// - Parameters:
+    ///   - localISS: This side's initial send sequence number for the
+    ///     connection.
+    ///   - senderMaximumSegmentSize: The SMSS to assume for this connection's
+    ///     send side (both the largest chunk `write()` will put in one
+    ///     outbound segment, and the value RFC 5681's congestion-control
+    ///     formulas are denominated in). Defaults to 536 bytes — RFC 879's
+    ///     default MSS for IPv4 when no MSS option has been negotiated —
+    ///     since this stack doesn't yet parse/negotiate the MSS option
+    ///     itself (that's the receive side's concern in `TCPOptions`, Task
+    ///     4; wiring a negotiated value into this connection is later
+    ///     tasks' territory).
+    public init(localISS: TCPSequenceNumber, senderMaximumSegmentSize: Int = 536) {
         self.state = .listen
         self.localISS = localISS
         self.remoteISN = nil
         self.receiveNext = nil
+        self.senderMaximumSegmentSize = senderMaximumSegmentSize
+        self.congestionController = TCPCongestionController(senderMaximumSegmentSize: senderMaximumSegmentSize)
     }
 
     /// Processes one inbound segment against the connection's current state,
@@ -86,6 +199,14 @@ public actor TCPConnection {
     ///
     /// Pure function of `state` + `segment` — performs no I/O; the caller is
     /// responsible for actually transmitting whatever segments are returned.
+    ///
+    /// This return value only ever carries payload-free control segments
+    /// (ACK/SYN-ACK/RST), exactly as before this task. Processing an inbound
+    /// segment can *also* trigger sending real outbound data (a
+    /// retransmission, or previously-buffered `write()` data now fitting
+    /// under a newly-opened window) — those are queued for
+    /// `drainPendingOutbound()` instead, since they carry payload bytes this
+    /// method's `[TCPHeader]` result has no field for.
     public func receive(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
         switch state {
         case .listen:
@@ -121,6 +242,83 @@ public actor TCPConnection {
         return data
     }
 
+    /// Queues `data` for transmission and immediately sends as much of it
+    /// (plus anything already buffered from an earlier call) as the current
+    /// send window allows: `min(receiverWindow, congestionWindow)` minus
+    /// bytes already in flight (RFC 793 §3.7 flow control combined with RFC
+    /// 5681 congestion control), chunked to at most
+    /// `senderMaximumSegmentSize` bytes per segment. Whatever doesn't fit is
+    /// held in `outboundBuffer` and sent later — see `flushOutboundBuffer()`.
+    ///
+    /// Returns `[]` without queuing anything if the connection isn't
+    /// `.established` yet: this stack has no notion of a "queue data before
+    /// the connection exists" API, and the states that could conceivably
+    /// still send half-closed data (`.finWait1`/`.closeWait`) aren't
+    /// implemented yet (Task 10's territory).
+    public func write(_ data: [UInt8]) async -> [TCPOutboundSegment] {
+        guard state == .established else { return [] }
+        outboundBuffer.append(contentsOf: data)
+        return flushOutboundBuffer()
+    }
+
+    /// Test-driving hook for the retransmission timer: advances this
+    /// connection's notion of elapsed time by `duration`, and — if the
+    /// oldest still-unacknowledged segment's time-since-sent has reached the
+    /// current RTO (RFC 6298 §5.1's "the retransmission timer expires") —
+    /// retransmits exactly that segment (§5.4: "Retransmit the earliest
+    /// segment that has not been acknowledged"), doubles the RTO (§5.5) and
+    /// notifies the congestion controller of the timeout (RFC 5681 §3.1).
+    ///
+    /// Production code (once `IPStack`, a later task, wires this connection
+    /// to real packet I/O) would call this from an actual timer/clock; tests
+    /// call it directly with an explicit duration, per this plan's global
+    /// constraint against depending on real wall-clock time in tests.
+    ///
+    /// Only the single oldest outstanding segment is ever retransmitted by
+    /// this method — matching RFC 6298 §5.4's single-timer-per-connection
+    /// model ("Retransmit the earliest segment that has not been
+    /// acknowledged") — never every overdue segment in the queue at once.
+    /// Known limitation of that model: if a *later*-queued segment is
+    /// independently overdue while an *earlier* one is still outstanding,
+    /// this method won't retransmit it until it becomes the earliest
+    /// outstanding segment itself (i.e. until everything ahead of it has
+    /// been acknowledged) — repeated calls keep re-checking only index 0,
+    /// which after a retransmission has its own `timeSinceSend` reset to
+    /// zero and so is unlikely to be immediately due again. Recovering a
+    /// loss further back in the window without waiting on that chain is
+    /// exactly what the duplicate-ACK / SACK-aware fast-retransmit path
+    /// (`processDuplicateAcknowledgment`) is for.
+    public func advanceTime(by duration: Duration) -> [TCPOutboundSegment] {
+        guard !retransmissionQueue.isEmpty else { return [] }
+
+        for index in retransmissionQueue.indices {
+            retransmissionQueue[index].timeSinceSend += duration
+        }
+
+        guard retransmissionQueue[0].timeSinceSend >= retransmissionTimer.currentRTO else {
+            return []
+        }
+
+        retransmissionTimer.backoff()
+        congestionController.onRetransmissionTimeout(
+            senderMaximumSegmentSize: senderMaximumSegmentSize,
+            flightSize: currentFlightSize()
+        )
+        return [retransmitEntry(at: 0)]
+    }
+
+    /// Returns, and clears, whatever outbound data segments were generated
+    /// as a side effect of processing an inbound acknowledgment during a
+    /// `receive(_:payload:)` call (a retransmission, or previously-buffered
+    /// `write()` data that a newly-freed window finally made room for). See
+    /// `pendingOutboundSegments`'s doc comment for why these aren't folded
+    /// into `receive(_:payload:)`'s own return value.
+    public func drainPendingOutbound() -> [TCPOutboundSegment] {
+        let pending = pendingOutboundSegments
+        pendingOutboundSegments = []
+        return pending
+    }
+
     /// RFC 793 §3.4: on receiving a SYN while `.listen`, record the peer's
     /// ISN and respond with our own SYN, ACK-ing theirs.
     private func receiveWhileListening(_ segment: TCPHeader) -> [TCPHeader] {
@@ -129,6 +327,8 @@ public actor TCPConnection {
         }
 
         remoteISN = segment.sequenceNumber
+        localPort = segment.destinationPort
+        remotePort = segment.sourcePort
         state = .synReceived
         return [synAckResponse(to: segment)]
     }
@@ -171,12 +371,38 @@ public actor TCPConnection {
         // to reach this method) requires having processed an inbound SYN in
         // `receiveWhileListening`, which always sets it.
         receiveNext = (remoteISN ?? segment.sequenceNumber) + 1
+        // SND.UNA/SND.NXT start at `localISS + 1`: the SYN we sent (in
+        // `synAckResponse(to:)`) occupied sequence number `localISS` itself.
+        sendUnacknowledged = localISS + 1
+        sendNext = localISS + 1
         return []
     }
 
     /// RFC 793 §3.9 (`SEGMENT ARRIVES`, `ESTABLISHED` state) data-transfer
-    /// processing, restricted to what this task needs: every inbound
-    /// segment carrying a payload gets an ACK back, in-order data is
+    /// processing: every inbound segment carrying a payload gets an ACK
+    /// back (delegated to `processInboundData`), and every inbound
+    /// `.ack`-flagged segment (whether or not it also carries payload)
+    /// updates this side's own send state (delegated to
+    /// `processInboundAcknowledgment`) — removing newly-acknowledged bytes
+    /// from `retransmissionQueue`, feeding the congestion controller and
+    /// retransmission timer, and handling duplicate ACKs / SACK-based
+    /// retransmission.
+    private func receiveWhileEstablished(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        var responses: [TCPHeader] = []
+
+        if !payload.isEmpty, let expected = receiveNext {
+            responses.append(processInboundData(segment, payload: payload, expected: expected))
+        }
+
+        if segment.flags.contains(.ack) {
+            receiverWindow = Int(segment.window)
+            processInboundAcknowledgment(segment, payload: payload)
+        }
+
+        return responses
+    }
+
+    /// The receive-side half of `receiveWhileEstablished`: in-order data is
     /// appended to the read queue and advances `receiveNext`, and
     /// out-of-order data is buffered untouched and gets a duplicate ACK for
     /// the current (unchanged) `receiveNext` — the signal RFC 5681 §2's
@@ -187,15 +413,7 @@ public actor TCPConnection {
     /// was lost) — that data is discarded rather than re-delivered, but is
     /// still ACKed at the current cumulative position so the peer learns we
     /// already have it.
-    ///
-    /// Pure segments with no payload (bare ACKs, keepalives) aren't part of
-    /// this task's brief or tests and are left unhandled (no response) —
-    /// FIN/window-update handling is later tasks' territory.
-    private func receiveWhileEstablished(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        guard let expected = receiveNext, !payload.isEmpty else {
-            return []
-        }
-
+    private func processInboundData(_ segment: TCPHeader, payload: [UInt8], expected: TCPSequenceNumber) -> TCPHeader {
         let segmentStart = segment.sequenceNumber
         let segmentEnd = segmentStart + Int32(payload.count)
 
@@ -203,7 +421,7 @@ public actor TCPConnection {
             // Entirely at-or-behind what's already been delivered: a stale
             // retransmission. Discard the payload (nothing new to queue),
             // but still ACK at the current cumulative position.
-            return [ackResponse(acknowledging: expected, to: segment)]
+            return ackResponse(acknowledging: expected, to: segment)
         }
 
         if segmentStart <= expected {
@@ -217,14 +435,215 @@ public actor TCPConnection {
             receiveNext = newExpected
             mergeContiguousOutOfOrderSegments()
             newExpected = receiveNext ?? newExpected
-            return [ackResponse(acknowledging: newExpected, to: segment)]
+            return ackResponse(acknowledging: newExpected, to: segment)
         }
 
         // `segmentStart > expected`: a genuine gap ahead of what we've seen
         // contiguously so far. Buffer it and re-ACK the last known-good
         // (unchanged) position — a duplicate ACK, per RFC 5681 §2.
         bufferOutOfOrder(sequence: segmentStart, bytes: payload)
-        return [ackResponse(acknowledging: expected, to: segment)]
+        return ackResponse(acknowledging: expected, to: segment)
+    }
+
+    /// The send-side half of `receiveWhileEstablished`: updates
+    /// `sendUnacknowledged`/`retransmissionQueue` from an inbound ACK,
+    /// samples RTT for `TCPRetransmissionTimer` (skipping retransmitted
+    /// segments per Karn's algorithm — see `OutstandingSegment.wasRetransmitted`),
+    /// feeds `TCPCongestionController`, and — for a duplicate ACK, or a SACK
+    /// block identifying a genuinely-missing range — retransmits.
+    ///
+    /// A "duplicate ACK" here (RFC 5681 §2, simplified to what this stack
+    /// tracks) is an `.ack`-flagged segment carrying no payload whose
+    /// acknowledgment number doesn't move `sendUnacknowledged` forward,
+    /// while data is still outstanding. (RFC 5681 §2 also requires the
+    /// advertised window to match the previous ACK's; this stack doesn't
+    /// track that condition, a simplification analogous to ones documented
+    /// elsewhere in this stack, e.g. `TCPCongestionController`'s `FlightSize`
+    /// note.)
+    ///
+    /// Any resulting outbound data segments are appended to
+    /// `pendingOutboundSegments` rather than returned directly — see that
+    /// property's doc comment for why.
+    private func processInboundAcknowledgment(_ segment: TCPHeader, payload: [UInt8]) {
+        guard let una = sendUnacknowledged, let nxt = sendNext else { return }
+        let ackNumber = segment.acknowledgmentNumber
+
+        // RFC 793 §3.9 (`SEGMENT ARRIVES`): "If the ACK acks something not
+        // yet sent (SEG.ACK > SND.NXT) then send an ACK, drop the segment,
+        // and return." This stack doesn't generate the extra ACK (nothing
+        // downstream of this method needs it, and none of this task's tests
+        // exercise that reply), but dropping the segment itself is essential
+        // — without this guard, a corrupted/malicious ACK number beyond
+        // SND.NXT would incorrectly remove genuinely-still-outstanding
+        // segments from `retransmissionQueue` and advance `sendUnacknowledged`
+        // past `sendNext`, violating SND.UNA <= SND.NXT.
+        guard ackNumber <= nxt else { return }
+
+        guard ackNumber > una else {
+            guard payload.isEmpty, ackNumber == una, !retransmissionQueue.isEmpty else {
+                return
+            }
+            pendingOutboundSegments += processDuplicateAcknowledgment(sackBlocks: segment.options.selectiveAcks)
+            return
+        }
+
+        // New cumulative ACK: remove every fully-covered outstanding
+        // segment, sampling RTT from the first one Karn's algorithm doesn't
+        // disqualify.
+        var newlyAckedBytes = 0
+        var sampledRoundTrip: Duration?
+
+        while let first = retransmissionQueue.first, first.sequenceStart + Int32(first.bytes.count) <= ackNumber {
+            retransmissionQueue.removeFirst()
+            newlyAckedBytes += first.bytes.count
+            if !first.wasRetransmitted, sampledRoundTrip == nil {
+                sampledRoundTrip = first.timeSinceSend
+            }
+        }
+
+        if let first = retransmissionQueue.first, ackNumber > first.sequenceStart {
+            // A partial ACK of the new head-of-queue segment (e.g. only part
+            // of a SACK-retransmitted segment was actually needed) — trim
+            // the acknowledged prefix rather than dropping the whole entry.
+            let ackedPrefix = Int(ackNumber - first.sequenceStart)
+            newlyAckedBytes += ackedPrefix
+            retransmissionQueue[0].bytes.removeFirst(ackedPrefix)
+            retransmissionQueue[0].sequenceStart = ackNumber
+        }
+
+        sendUnacknowledged = ackNumber
+
+        if let sampledRoundTrip {
+            retransmissionTimer.recordRoundTrip(sampledRoundTrip)
+        }
+        if newlyAckedBytes > 0 {
+            congestionController.onAckReceived(bytesAcked: newlyAckedBytes, senderMaximumSegmentSize: senderMaximumSegmentSize)
+        }
+
+        pendingOutboundSegments += flushOutboundBuffer()
+    }
+
+    /// RFC 5681 §3.2's fast-retransmit trigger: on the 3rd consecutive
+    /// duplicate ACK, retransmit without waiting for the RTO. If the peer's
+    /// ACK carried SACK blocks (RFC 2018 §3), those describe exactly which
+    /// ranges of the outstanding window it has actually received out of
+    /// order — everything *not* covered by them is genuinely missing, so
+    /// only those ranges are resent (RFC 6675's SACK-based loss recovery)
+    /// rather than the classic Reno behavior of blindly resending just the
+    /// oldest unacked segment. If SACK blocks are present but happen not to
+    /// identify any queued segment as missing, this falls back to the
+    /// classic behavior anyway, so a fast-retransmit signal never silently
+    /// results in nothing being resent.
+    private func processDuplicateAcknowledgment(sackBlocks: [(TCPSequenceNumber, TCPSequenceNumber)]) -> [TCPOutboundSegment] {
+        let shouldRetransmit = congestionController.onDuplicateAck(flightSize: currentFlightSize())
+        guard shouldRetransmit else { return [] }
+
+        if !sackBlocks.isEmpty {
+            let sackRetransmissions = retransmitMissingRanges(sackBlocks: sackBlocks)
+            if !sackRetransmissions.isEmpty {
+                return sackRetransmissions
+            }
+        }
+
+        guard !retransmissionQueue.isEmpty else { return [] }
+        return [retransmitEntry(at: 0)]
+    }
+
+    /// RFC 6675's SACK-based loss recovery, simplified to this stack's
+    /// needs: an outstanding segment is retransmitted only if no SACK block
+    /// the peer just reported fully covers its byte range — i.e. only
+    /// genuinely-missing data is resent, not every unacknowledged segment
+    /// still sitting in `retransmissionQueue`.
+    private func retransmitMissingRanges(sackBlocks: [(TCPSequenceNumber, TCPSequenceNumber)]) -> [TCPOutboundSegment] {
+        guard !sackBlocks.isEmpty else { return [] }
+
+        var responses: [TCPOutboundSegment] = []
+        for index in retransmissionQueue.indices {
+            let entry = retransmissionQueue[index]
+            let entryEnd = entry.sequenceStart + Int32(entry.bytes.count)
+            guard !isFullyCovered(entry.sequenceStart, entryEnd, by: sackBlocks) else { continue }
+            responses.append(retransmitEntry(at: index))
+        }
+        return responses
+    }
+
+    /// Whether some single SACK block in `sackBlocks` fully contains the
+    /// range `[start, end)`.
+    private func isFullyCovered(_ start: TCPSequenceNumber, _ end: TCPSequenceNumber, by sackBlocks: [(TCPSequenceNumber, TCPSequenceNumber)]) -> Bool {
+        for (left, right) in sackBlocks {
+            if left <= start, end <= right {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Marks the outstanding segment at `index` as retransmitted (disabling
+    /// it as an RTT-sample source per Karn's algorithm, and restarting its
+    /// own overdue-since-last-sent clock) and rebuilds it as an outbound
+    /// segment.
+    @discardableResult
+    private func retransmitEntry(at index: Int) -> TCPOutboundSegment {
+        retransmissionQueue[index].wasRetransmitted = true
+        retransmissionQueue[index].timeSinceSend = .zero
+        let entry = retransmissionQueue[index]
+        return dataSegment(sequenceStart: entry.sequenceStart, bytes: entry.bytes)
+    }
+
+    /// Sends as many `senderMaximumSegmentSize`-sized chunks of
+    /// `outboundBuffer` as the current send window — `min(receiverWindow,
+    /// congestionWindow)` minus bytes already in flight — allows, queuing
+    /// each as a new outstanding (unacknowledged) segment. Whatever doesn't
+    /// fit stays buffered for a later call (from `write()`, or from
+    /// `processInboundAcknowledgment(_:payload:)` once an ACK frees up
+    /// window space).
+    private func flushOutboundBuffer() -> [TCPOutboundSegment] {
+        guard var cursor = sendNext else { return [] }
+        var responses: [TCPOutboundSegment] = []
+
+        while !outboundBuffer.isEmpty {
+            let allowedWindow = min(receiverWindow, congestionController.congestionWindow)
+            let available = allowedWindow - currentFlightSize()
+            guard available > 0 else { break }
+
+            let chunkSize = min(available, outboundBuffer.count, senderMaximumSegmentSize)
+            guard chunkSize > 0 else { break }
+
+            let chunk = Array(outboundBuffer.prefix(chunkSize))
+            outboundBuffer.removeFirst(chunkSize)
+
+            retransmissionQueue.append(OutstandingSegment(sequenceStart: cursor, bytes: chunk))
+            responses.append(dataSegment(sequenceStart: cursor, bytes: chunk))
+            cursor = cursor + Int32(chunk.count)
+        }
+
+        sendNext = cursor
+        return responses
+    }
+
+    /// The real `FlightSize` (RFC 5681) this connection currently has
+    /// outstanding: the sum of every not-yet-acknowledged byte actually
+    /// sitting in `retransmissionQueue`. Fed to `TCPCongestionController`'s
+    /// `flightSize` parameters instead of approximating it from `cwnd` — see
+    /// that type's file-level `FlightSize` note.
+    private func currentFlightSize() -> Int {
+        retransmissionQueue.reduce(0) { $0 + $1.bytes.count }
+    }
+
+    /// Builds an outbound data segment for `bytes` starting at
+    /// `sequenceStart`, carrying whatever this side would currently ACK
+    /// (`receiveNext`) so every segment we send remains a valid ACK too, per
+    /// TCP's convention that essentially every post-handshake segment has
+    /// `.ack` set.
+    private func dataSegment(sequenceStart: TCPSequenceNumber, bytes: [UInt8]) -> TCPOutboundSegment {
+        var header = TCPHeader(
+            sourcePort: localPort,
+            destinationPort: remotePort,
+            sequenceNumber: sequenceStart,
+            acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
+        )
+        header.flags = [.ack]
+        return TCPOutboundSegment(header: header, payload: bytes)
     }
 
     /// Inserts (or, if a segment at the same starting sequence number is
@@ -275,19 +694,23 @@ public actor TCPConnection {
     /// Builds a bare-ACK response to an inbound data segment, acknowledging
     /// cumulative sequence number `ack` (either the newly-advanced
     /// `receiveNext`, for in-order data, or the unchanged one, for a
-    /// duplicate ACK).
+    /// duplicate ACK). If out-of-order data is currently buffered, attaches
+    /// SACK blocks (RFC 2018 §3) describing exactly the ranges held, so the
+    /// peer's own retransmission logic can (per RFC 6675) resend only what's
+    /// genuinely still missing rather than the whole window.
     private func ackResponse(acknowledging ack: TCPSequenceNumber, to segment: TCPHeader) -> TCPHeader {
         var response = TCPHeader(
             sourcePort: segment.destinationPort,
             destinationPort: segment.sourcePort,
-            // This task doesn't yet track outgoing data (that's `write()`'s
-            // job, deferred — see the file-level notes); the only sequence
-            // number this side has sent so far is its SYN, which occupies
-            // `localISS`, so the next octet it would send is `localISS + 1`.
-            sequenceNumber: localISS + 1,
+            sequenceNumber: sendNext ?? (localISS + 1),
             acknowledgmentNumber: ack
         )
         response.flags = [.ack]
+        if !outOfOrderSegments.isEmpty {
+            response.options.selectiveAcks = outOfOrderSegments.map { entry in
+                (entry.sequence, entry.sequence + Int32(entry.bytes.count))
+            }
+        }
         return response
     }
 
@@ -308,5 +731,35 @@ public actor TCPConnection {
         )
         response.flags = [.syn, .ack]
         return response
+    }
+
+    #if DEBUG
+    /// Test-only seam exposing the internal RTO estimate, so tests can
+    /// verify Karn's algorithm (see `OutstandingSegment.wasRetransmitted`'s
+    /// doc comment): that an ACK covering a retransmitted segment never
+    /// feeds its (ambiguous) elapsed time to
+    /// `TCPRetransmissionTimer.recordRoundTrip(_:)`. Not `public`, and
+    /// compiled only into debug builds — reachable only via `@testable
+    /// import` from this module's own test target, matching
+    /// `TCPCongestionController.forceCongestionAvoidance(cwnd:ssthresh:)`'s
+    /// precedent.
+    var debugCurrentRTO: Duration { retransmissionTimer.currentRTO }
+    #endif
+}
+
+/// An outbound TCP segment paired with its actual payload bytes.
+///
+/// `TCPHeader` alone (the type `receive(_:payload:)` returns) has no field
+/// for payload — sufficient for that method, since every response it builds
+/// (ACK/SYN-ACK/RST) is payload-free by construction. `write(_:)`,
+/// `advanceTime(by:)`, and `drainPendingOutbound()` generate real *data*
+/// segments, which do carry payload, so they return this pair instead.
+public struct TCPOutboundSegment: Sendable, Equatable {
+    public let header: TCPHeader
+    public let payload: [UInt8]
+
+    public init(header: TCPHeader, payload: [UInt8]) {
+        self.header = header
+        self.payload = payload
     }
 }

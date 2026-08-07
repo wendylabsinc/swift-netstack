@@ -10,17 +10,18 @@
 /// the wire, and for actually retransmitting when `onDuplicateAck()` or
 /// `onRetransmissionTimeout(senderMaximumSegmentSize:)` says to.
 ///
-/// Known simplification: RFC 5681 §3.2 step 2 and the RTO-timeout handling
-/// in §3.1 both compute the new `ssthresh` from `FlightSize` — the amount
-/// of data actually outstanding in the network — which this type has no way
-/// to observe, since it is never handed packets or sequence numbers. It
-/// uses `congestionWindow` as a stand-in for `FlightSize`. RFC 5681 §3.1
-/// explicitly flags this as "an easy mistake to make," since in some
-/// implementations `cwnd` can grow past what's actually in flight (e.g.
-/// while the sender is application-limited). Given this type's interface
-/// (no bytes-in-flight tracking), `cwnd` is the only signal available to
-/// it; a caller that can track real `FlightSize` should do so and adjust
-/// accordingly if greater accuracy is required.
+/// `FlightSize` note: RFC 5681 §3.2 step 2 and the RTO-timeout handling in
+/// §3.1 both compute the new `ssthresh` from `FlightSize` — the amount of
+/// data actually outstanding in the network, not `cwnd` itself. RFC 5681
+/// §3.1 explicitly flags substituting `cwnd` for `FlightSize` as "an easy
+/// mistake to make," since in some implementations `cwnd` can grow past
+/// what's actually in flight (e.g. while the sender is application-limited).
+/// This type has no notion of packets or sequence numbers of its own, so
+/// `onDuplicateAck(flightSize:)` and
+/// `onRetransmissionTimeout(senderMaximumSegmentSize:flightSize:)` both take
+/// `flightSize` as an explicit parameter, supplied by the caller from its
+/// own real bytes-in-flight accounting (`TCPConnection`'s retransmission
+/// queue), rather than approximating it from `cwnd` internally.
 public struct TCPCongestionController: Sendable {
     /// Congestion window in bytes: a sender-side limit on how much
     /// unacknowledged data may be outstanding on the connection.
@@ -115,12 +116,17 @@ public struct TCPCongestionController: Sendable {
     /// retransmit the segment believed lost (RFC 5681 §3.2 steps 2-3: sets
     /// `ssthresh` per eq. (4) and inflates `cwnd` to `ssthresh + 3*SMSS`).
     ///
+    /// - Parameter flightSize: `FlightSize` per RFC 5681 §3.2 step 2 (eq.
+    ///   4) — the real number of bytes currently outstanding (sent but not
+    ///   yet acknowledged), as tracked by the caller's own retransmission
+    ///   queue. See the file-level `FlightSize` note.
+    ///
     /// Further duplicate ACKs after the third return `false` and instead
     /// inflate `cwnd` by one SMSS each, per §3.2 step 4 ("For each
     /// additional duplicate ACK received (after the third), cwnd MUST be
     /// incremented by SMSS").
     @discardableResult
-    public mutating func onDuplicateAck() -> Bool {
+    public mutating func onDuplicateAck(flightSize: Int) -> Bool {
         duplicateAckCount += 1
 
         if isInFastRecovery {
@@ -132,7 +138,7 @@ public struct TCPCongestionController: Sendable {
 
         // §3.2 step 2 (eq. 4) and step 3.
         slowStartThreshold = Self.halvedSlowStartThreshold(
-            flightSizeApproximation: congestionWindow,
+            flightSize: flightSize,
             senderMaximumSegmentSize: senderMaximumSegmentSize
         )
         congestionWindow = slowStartThreshold + 3 * senderMaximumSegmentSize
@@ -144,10 +150,14 @@ public struct TCPCongestionController: Sendable {
     /// §3.1: `ssthresh` is reduced per eq. (4) and `cwnd` collapses to
     /// exactly 1*SMSS (the "loss window," LW — "regardless of the value of
     /// IW"), returning the connection to slow start.
-    public mutating func onRetransmissionTimeout(senderMaximumSegmentSize: Int) {
+    ///
+    /// - Parameter flightSize: `FlightSize` per RFC 5681 §3.1's eq. (4) —
+    ///   see `onDuplicateAck(flightSize:)`'s parameter doc and the
+    ///   file-level `FlightSize` note.
+    public mutating func onRetransmissionTimeout(senderMaximumSegmentSize: Int, flightSize: Int) {
         self.senderMaximumSegmentSize = senderMaximumSegmentSize
         slowStartThreshold = Self.halvedSlowStartThreshold(
-            flightSizeApproximation: congestionWindow,
+            flightSize: flightSize,
             senderMaximumSegmentSize: senderMaximumSegmentSize
         )
         congestionWindow = senderMaximumSegmentSize
@@ -156,8 +166,8 @@ public struct TCPCongestionController: Sendable {
     }
 
     /// RFC 5681 eq. (4): `ssthresh = max(FlightSize/2, 2*SMSS)`.
-    private static func halvedSlowStartThreshold(flightSizeApproximation: Int, senderMaximumSegmentSize smss: Int) -> Int {
-        max(flightSizeApproximation / 2, 2 * smss)
+    private static func halvedSlowStartThreshold(flightSize: Int, senderMaximumSegmentSize smss: Int) -> Int {
+        max(flightSize / 2, 2 * smss)
     }
 
     #if DEBUG
