@@ -1,19 +1,24 @@
 /// Errors that can occur while parsing an IPv4 header from raw bytes.
 public enum IPv4ParsingError: Error, Sendable, Equatable {
-    /// Fewer than 20 bytes were supplied, or the buffer is shorter than the
-    /// header length (`ihl * 4`) it declares.
+    /// Fewer than 20 bytes were supplied.
     case truncated
     /// The ones'-complement checksum over the header did not validate.
     case invalidChecksum
     /// The header declared an IP version other than 4.
     case unsupportedVersion(UInt8)
+    /// The header declared IP options (`ihl` other than `5`, i.e. more than
+    /// the fixed 20-byte header). This type does not model or preserve IP
+    /// options, so headers that carry them are rejected rather than
+    /// silently truncated or mishandled on a later `serialize()`.
+    case optionsNotSupported(ihl: UInt8)
 }
 
 /// A parsed (or to-be-serialized) IPv4 header.
 ///
 /// This models only the fixed 20-byte header (no IP options); `ihl` is
-/// always `5` for headers this type produces, and `parse` accepts headers
-/// with a larger `ihl` but only interprets the fixed portion.
+/// always `5`. `parse` rejects any header declaring `ihl != 5` with
+/// `.optionsNotSupported`, since this type has no way to preserve options
+/// through a later `serialize()`.
 public struct IPv4Header: Sendable, Equatable {
     /// IP version. Always `4` for a validly parsed header.
     public var version: UInt8
@@ -83,10 +88,11 @@ public struct IPv4Header: Sendable, Equatable {
 
     /// Parses an IPv4 header from `bytes`, validating the header checksum.
     ///
-    /// - Throws: `.truncated` if fewer than 20 bytes (or fewer than the
-    ///   declared `ihl * 4` bytes) are present; `.unsupportedVersion` if the
-    ///   version nibble isn't 4; `.invalidChecksum` if the header checksum
-    ///   doesn't validate.
+    /// - Throws: `.truncated` if fewer than 20 bytes are present;
+    ///   `.unsupportedVersion` if the version nibble isn't 4;
+    ///   `.optionsNotSupported` if `ihl` isn't `5` (i.e. the header declares
+    ///   IP options); `.invalidChecksum` if the header checksum doesn't
+    ///   validate.
     public static func parse(_ bytes: Span<UInt8>) throws(IPv4ParsingError) -> IPv4Header {
         guard bytes.count >= 20 else {
             throw .truncated
@@ -100,9 +106,8 @@ public struct IPv4Header: Sendable, Equatable {
             throw .unsupportedVersion(version)
         }
 
-        let headerLength = Int(ihl) * 4
-        guard bytes.count >= headerLength, headerLength >= 20 else {
-            throw .truncated
+        guard ihl == 5 else {
+            throw .optionsNotSupported(ihl: ihl)
         }
 
         // Validate the header checksum: the ones'-complement sum of all
@@ -110,7 +115,7 @@ public struct IPv4Header: Sendable, Equatable {
         // must equal 0xFFFF.
         var sum: UInt32 = 0
         var i = 0
-        while i < headerLength {
+        while i < 20 {
             let word = UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
             sum += word
             i += 2
@@ -152,17 +157,17 @@ public struct IPv4Header: Sendable, Equatable {
     /// and inserting a correct header checksum.
     ///
     /// - Parameter payloadLength: The length of the payload that will follow
-    ///   this header; when non-negative, `totalLength` in the output is
-    ///   `20 + payloadLength`. Defaults to `-1`, a sentinel meaning
-    ///   "not specified" — in that case `self.totalLength` is used as-is.
-    ///   (`self.totalLength` is typically already correct when constructing
-    ///   a header for a known payload; pass `payloadLength` explicitly when
-    ///   assembling a header before the final payload length is known.)
-    public func serialize(payloadLength: Int = -1) -> [UInt8] {
+    ///   this header. When supplied, `totalLength` in the output is
+    ///   `20 + payloadLength`, overriding `self.totalLength`. Defaults to
+    ///   `nil`, meaning "not specified" — in that case `self.totalLength` is
+    ///   used as already set (typically already correct when constructing a
+    ///   header for a known payload). Pass `payloadLength` explicitly when
+    ///   assembling a header before the final payload length is known.
+    public func serialize(payloadLength: Int? = nil) -> [UInt8] {
         var b = [UInt8](repeating: 0, count: 20)
 
         let effectiveTotalLength: UInt16 =
-            payloadLength >= 0 ? UInt16(20 + payloadLength) : totalLength
+            payloadLength.map { UInt16(20 + $0) } ?? totalLength
 
         b[0] = (version << 4) | (ihl & 0x0F)
         b[1] = 0  // DSCP/ECN, not modeled

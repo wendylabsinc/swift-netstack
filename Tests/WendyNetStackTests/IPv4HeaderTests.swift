@@ -46,6 +46,26 @@ import Testing
         #expect(reparsed.destinationAddress == original.destinationAddress)
         #expect(reparsed.totalLength == original.totalLength)
     }
+
+    @Test func `rejects a header declaring IP options`() {
+        var bytes = ipv4HeaderFixture(totalLength: 40, ttl: 64, proto: 6, src: (10, 0, 0, 1), dst: (10, 0, 0, 2))
+        bytes[0] = 0x46  // version 4, IHL 6 (declares options this type doesn't model)
+        #expect(throws: IPv4ParsingError.optionsNotSupported(ihl: 6)) {
+            try bytes.withSpan { span in try IPv4Header.parse(span) }
+        }
+    }
+
+    @Test func `serialize with an explicit payloadLength overrides the stored totalLength`() {
+        // totalLength is deliberately set to a stale/wrong value here; passing
+        // payloadLength: 8 to serialize() must override it with 20 + 8 = 28.
+        let header = IPv4Header(
+            totalLength: 999, ttl: 64, protocolNumber: 17,
+            sourceAddress: (10, 0, 0, 1), destinationAddress: (10, 0, 0, 2)
+        )
+        let bytes = header.serialize(payloadLength: 8)
+        let reparsed = try! bytes.withSpan { span in try IPv4Header.parse(span) }
+        #expect(reparsed.totalLength == 28)
+    }
 }
 
 /// Builds a minimal, checksum-correct 20-byte IPv4 header for test fixtures.
