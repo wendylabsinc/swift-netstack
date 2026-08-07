@@ -192,6 +192,21 @@ public actor IPStack {
             return []
         }
 
+        // RFC 793 §3.1's checksum is mandatory for TCP. `TCPHeader.parse`
+        // deliberately doesn't validate it — validation needs the
+        // pseudo-header's source/destination addresses, which aren't part of
+        // the TCP bytes — so this, the layer that *has* those addresses, is
+        // where it has to happen. Dropped exactly like any other malformed
+        // packet: silently, with no handler fired.
+        guard Self.transportChecksumIsValid(
+            ipPayload,
+            protocolNumber: 6,
+            sourceAddress: ipHeader.sourceAddress,
+            destinationAddress: ipHeader.destinationAddress
+        ) else {
+            return []
+        }
+
         // Recomputed directly from the wire bytes (not from
         // `tcpHeader.dataOffset`, a value `TCPHeader` derives from
         // *round-tripping* its own parsed `options` back through
@@ -258,6 +273,24 @@ public actor IPStack {
         guard let udpHeader = try? ipPayload.withSpan({ span in try UDPHeader.parse(span) }) else {
             return
         }
+
+        // RFC 768: for IPv4/UDP a checksum field of `0` means "no checksum
+        // was computed", not "the checksum is zero" — a sender that opts out
+        // must not have its datagrams dropped as corrupt. (A genuinely
+        // computed zero goes on the wire as all-ones instead, which is
+        // exactly what frees `0` to carry this meaning; see
+        // `UDPHeader.buildSegment`.) Any other value is validated.
+        if udpHeader.checksum != 0 {
+            guard Self.transportChecksumIsValid(
+                ipPayload,
+                protocolNumber: 17,
+                sourceAddress: ipHeader.sourceAddress,
+                destinationAddress: ipHeader.destinationAddress
+            ) else {
+                return
+            }
+        }
+
         guard let newUDPDatagramHandler else { return }
 
         let payload = ipPayload.count > 8 ? Array(ipPayload[8...]) : []
@@ -268,6 +301,55 @@ public actor IPStack {
             ipHeader.destinationAddress,
             udpHeader.destinationPort
         )
+    }
+
+    /// Whether `segment`'s own checksum field validates against its contents
+    /// and the RFC 793 §3.1 / RFC 768 pseudo-header (source address,
+    /// destination address, a zero byte, the protocol number, and the
+    /// transport length).
+    ///
+    /// The check is the standard ones'-complement one: summing every 16-bit
+    /// word of the pseudo-header and the segment — checksum field included,
+    /// exactly as received — must yield `0xFFFF`. That's the same arithmetic
+    /// `TCPHeader.serialize`/`UDPHeader.buildSegment` use to *produce* the
+    /// value, just run in the verifying direction, which is why every packet
+    /// those methods build passes here by construction.
+    ///
+    /// `segment.count` is used as the pseudo-header's transport length, to
+    /// match what those two serializers put there. That means a link layer
+    /// which pads the frame beyond the IP header's `totalLength` would make
+    /// this fail; trimming the upper-layer payload to `totalLength` is a
+    /// separate (and separately tracked) gap in `receive(_:)`.
+    private static func transportChecksumIsValid(
+        _ segment: [UInt8],
+        protocolNumber: UInt8,
+        sourceAddress: (UInt8, UInt8, UInt8, UInt8),
+        destinationAddress: (UInt8, UInt8, UInt8, UInt8)
+    ) -> Bool {
+        var sum: UInt32 = 0
+
+        sum += UInt32(sourceAddress.0) << 8 | UInt32(sourceAddress.1)
+        sum += UInt32(sourceAddress.2) << 8 | UInt32(sourceAddress.3)
+        sum += UInt32(destinationAddress.0) << 8 | UInt32(destinationAddress.1)
+        sum += UInt32(destinationAddress.2) << 8 | UInt32(destinationAddress.3)
+        sum += UInt32(protocolNumber)  // zero byte + protocol number
+        sum += UInt32(segment.count)
+
+        var i = 0
+        while i + 1 < segment.count {
+            sum += UInt32(segment[i]) << 8 | UInt32(segment[i + 1])
+            i += 2
+        }
+        if i < segment.count {
+            // Odd trailing byte: padded with a zero low byte, matching how
+            // both serializers handle it.
+            sum += UInt32(segment[i]) << 8
+        }
+
+        while sum > 0xFFFF {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        return sum == 0xFFFF
     }
 
     /// Hands out a fresh initial send sequence number for a newly created

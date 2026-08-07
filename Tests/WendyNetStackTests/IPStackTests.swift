@@ -57,7 +57,7 @@ private actor CallRecorder<Value: Sendable> {
 }
 
 @Suite struct `ip stack` {
-    @Test func `inbound SYN to an unseen four-tuple creates a connection and fires onNewTCPConnection`() async {
+    @Test func `inbound SYN to an unseen four-tuple creates a connection and fires onNewTCPConnection`() async throws {
         let stack = IPStack()
         let recorder = CallRecorder<Int>()
         await stack.onNewTCPConnection { _ in await recorder.record(1) }
@@ -75,20 +75,20 @@ private actor CallRecorder<Value: Sendable> {
 
         // The response should be a full IP+TCP SYN-ACK packet, addresses
         // swapped relative to the inbound packet.
-        let replyIP = try! responses[0].withSpan { span in try IPv4Header.parse(span) }
+        let replyIP = try responses[0].withSpan { span in try IPv4Header.parse(span) }
         #expect(replyIP.sourceAddress == (10, 0, 0, 2))
         #expect(replyIP.destinationAddress == (10, 0, 0, 1))
         #expect(replyIP.protocolNumber == 6)
 
         let replyTCPBytes = Array(responses[0].dropFirst(20))
-        let replyTCP = try! replyTCPBytes.withSpan { span in try TCPHeader.parse(span) }
+        let replyTCP = try replyTCPBytes.withSpan { span in try TCPHeader.parse(span) }
         #expect(replyTCP.flags == [.syn, .ack])
         #expect(replyTCP.sourcePort == 80)
         #expect(replyTCP.destinationPort == 5000)
         #expect(replyTCP.acknowledgmentNumber == TCPSequenceNumber(501))
     }
 
-    @Test func `a following segment for the same four-tuple dispatches to the existing connection, not a new one`() async {
+    @Test func `a following segment for the same four-tuple dispatches to the existing connection, not a new one`() async throws {
         let stack = IPStack()
         let recorder = CallRecorder<TCPConnection>()
         await stack.onNewTCPConnection { connection in await recorder.record(connection) }
@@ -105,7 +105,7 @@ private actor CallRecorder<Value: Sendable> {
         // Learn the SYN-ACK's own sequence number (this side's ISS, chosen
         // internally by IPStack) so the follow-up ACK can correctly complete
         // the handshake.
-        let synAckTCP = try! Array(synResponses[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
+        let synAckTCP = try Array(synResponses[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
         let iss = synAckTCP.sequenceNumber
 
         let ackPacket = makeTCPPacket(
@@ -128,7 +128,7 @@ private actor CallRecorder<Value: Sendable> {
         #expect(await capturedConnection.state == .established)
     }
 
-    @Test func `inbound UDP datagram fires onNewUDPDatagram with correctly parsed payload and all four addresses-ports`() async {
+    @Test func `inbound UDP datagram fires onNewUDPDatagram with correctly parsed payload and all four addresses-ports`() async throws {
         let stack = IPStack()
         struct UDPCall: Sendable {
             var payload: [UInt8]
@@ -165,7 +165,73 @@ private actor CallRecorder<Value: Sendable> {
         #expect(call.destinationPort == 53)
     }
 
-    @Test func `a malformed truncated packet is silently dropped without throwing or firing any handler`() async {
+    @Test func `a TCP segment whose checksum does not validate is dropped`() async throws {
+        // `TCPHeader.parse` reads the checksum without validating it --
+        // validation needs the pseudo-header's source/destination addresses,
+        // which aren't part of the TCP bytes. `IPStack` is the layer that
+        // has them, so it's the layer that has to check: without this, a
+        // corrupted segment is delivered into `readQueue` as valid stream
+        // bytes, and a bit flip in a SEQ field is enough to trip RFC 793
+        // §3.9's acceptability test on an otherwise healthy connection.
+        let stack = IPStack()
+        let recorder = CallRecorder<Int>()
+        await stack.onNewTCPConnection { _ in await recorder.record(1) }
+
+        var packet = makeTCPPacket(
+            sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
+            destinationAddress: (10, 0, 0, 2), destinationPort: 80,
+            sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
+        )
+        packet[20 + 16] ^= 0xFF  // the TCP checksum field's high byte
+
+        let responses = await stack.receive(packet)
+
+        #expect(responses.isEmpty)
+        #expect(await recorder.count == 0)
+    }
+
+    @Test func `a UDP datagram whose checksum does not validate is dropped`() async throws {
+        let stack = IPStack()
+        let recorder = CallRecorder<Int>()
+        await stack.onNewUDPDatagram { _, _, _, _, _ in await recorder.record(1) }
+
+        var packet = makeUDPPacket(
+            sourceAddress: (10, 0, 0, 5), sourcePort: 12345,
+            destinationAddress: (10, 0, 0, 9), destinationPort: 53,
+            payload: [0xDE, 0xAD, 0xBE, 0xEF]
+        )
+        packet[20 + 8] ^= 0xFF  // corrupt the payload, leaving the checksum stale
+
+        _ = await stack.receive(packet)
+
+        #expect(await recorder.count == 0)
+    }
+
+    @Test func `a UDP datagram with a zero checksum is accepted, per RFC 768`() async throws {
+        // RFC 768: a `0` checksum field means "no checksum was computed",
+        // not "the checksum is zero" -- a sender that opts out must not have
+        // its datagrams dropped as corrupt. (A genuinely computed zero is
+        // transmitted as all-ones instead, which is why `0` is free to carry
+        // this meaning.)
+        let stack = IPStack()
+        let recorder = CallRecorder<[UInt8]>()
+        await stack.onNewUDPDatagram { payload, _, _, _, _ in await recorder.record(payload) }
+
+        var packet = makeUDPPacket(
+            sourceAddress: (10, 0, 0, 5), sourcePort: 12345,
+            destinationAddress: (10, 0, 0, 9), destinationPort: 53,
+            payload: [0xDE, 0xAD, 0xBE, 0xEF]
+        )
+        packet[20 + 6] = 0
+        packet[20 + 7] = 0
+
+        _ = await stack.receive(packet)
+
+        #expect(await recorder.count == 1)
+        #expect(await recorder.values[0] == [0xDE, 0xAD, 0xBE, 0xEF])
+    }
+
+    @Test func `a malformed truncated packet is silently dropped without throwing or firing any handler`() async throws {
         let stack = IPStack()
         let tcpRecorder = CallRecorder<Int>()
         let udpRecorder = CallRecorder<Int>()
