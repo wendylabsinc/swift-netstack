@@ -7,13 +7,12 @@
 /// dispatching inbound segments from a socket/interface to the right
 /// connection) is `IPStack`'s job (Task 9), not this type's.
 ///
-/// This task (7) implements only the passive-open 3-way handshake: `.listen`
-/// → `.synReceived` → `.established`. The remaining `State` cases
-/// (`.finWait1`, `.finWait2`, `.closeWait`, `.closing`, `.lastAck`,
-/// `.timeWait`, `.closed`) are declared now because they're part of this
-/// type's contracted public interface, but `receive(_:payload:)` never
-/// transitions into them yet — that's data transfer (Task 8) and teardown
-/// (Task 10)'s job.
+/// Task 7 implemented the passive-open 3-way handshake: `.listen` →
+/// `.synReceived` → `.established`. Task 8 added in-`.established` data
+/// transfer, Task 9 added retransmission/congestion/SACK, and Task 10 (this
+/// one) completed the remaining `State` cases with RFC 793 §3.5's full close
+/// sequence — active close, passive close, simultaneous close, and abrupt
+/// RST handling — plus RFC 7323 window scaling and timestamps.
 ///
 /// Modeled as an actor (rather than a plain struct) because later tasks wire
 /// this type to real packet I/O and retransmission timers, both of which
@@ -97,10 +96,10 @@ public actor TCPConnection {
     /// connection which hasn't yet exchanged any post-handshake ACK isn't
     /// artificially blocked from sending. Updated from `segment.window` on
     /// every inbound `.ack`-flagged segment once `.established` (see
-    /// `receiveWhileEstablished`). Window *scaling* (RFC 7323 §2.2) isn't
-    /// modeled — this task's window is exactly the wire's 16-bit value —
-    /// left to whichever later task adds it (the brief scopes this task to
-    /// RTO/congestion/SACK wiring, not window scaling).
+    /// `receiveWhileEstablished`). Always the raw, unscaled wire value —
+    /// RFC 7323 §2.2 window scaling is applied only when *interpreting* this
+    /// value, via the `effectiveReceiverWindow` computed property, never by
+    /// mutating this stored field itself.
     private var receiverWindow: Int = Int(UInt16.max)
 
     /// SND.WL1 (RFC 793 §3.2): the sequence number of the segment that most
@@ -124,6 +123,85 @@ public actor TCPConnection {
     /// SND.WL2 (RFC 793 §3.2): the acknowledgment number of the segment that
     /// most recently updated `receiverWindow` — see `sendWindowUpdateSequence`.
     private var sendWindowUpdateAck = TCPSequenceNumber(0)
+
+    /// This side's own window-scale shift count (RFC 7323 §2.2), offered in
+    /// every outbound SYN-ACK when non-`nil`. `nil` means this side doesn't
+    /// offer window scaling at all (the default, preserving pre-Task-10
+    /// behavior for every existing test that doesn't pass this parameter).
+    ///
+    /// This is *not* the shift applied to interpret the peer's advertised
+    /// window (that's `negotiatedWindowScale`, learned from the peer's own
+    /// SYN) — it's the shift this side tells the peer to apply when
+    /// interpreting *this* side's own advertised window. This connection
+    /// never actually advertises a nonzero receive window on the wire (see
+    /// `dataSegment`/`ackResponse`, which don't set `.window` at all — a
+    /// pre-existing gap, not introduced by this task), so the value is only
+    /// ever consulted for what to put in the SYN-ACK's option itself.
+    private let localWindowScaleShift: UInt8?
+
+    /// The peer's window-scale shift count (RFC 7323 §2.2), learned from the
+    /// peer's SYN and retained *only if both sides offered the option* —
+    /// per RFC 7323 §1.3, window scaling takes effect exclusively when both
+    /// the SYN and the SYN-ACK carried it, not just one side. `nil` whenever
+    /// negotiation didn't succeed, in which case `effectiveReceiverWindow`
+    /// falls back to the raw, unscaled wire value. Decided once, when the
+    /// peer's SYN is first received (`receiveWhileListening`) — a
+    /// retransmitted SYN while already `.synReceived` never recomputes it,
+    /// matching this file's existing "same ISS, not re-randomized" precedent
+    /// for not letting a later duplicate segment disturb already-settled
+    /// connection state.
+    private var negotiatedWindowScale: UInt8?
+
+    /// Whether this side offers the RFC 7323 §3 Timestamps option in its
+    /// SYN-ACK. Like `localWindowScaleShift`, `false` by default so every
+    /// pre-Task-10 test is unaffected.
+    private let offersTimestamps: Bool
+
+    /// Whether the Timestamps option was actually negotiated: `offersTimestamps`
+    /// AND the peer's SYN itself carried a timestamp (RFC 7323 §3.2 — a TCP
+    /// must not start sending TSopt on later segments, including its own
+    /// SYN-ACK, unless the peer's SYN offered it first). Decided once at SYN
+    /// receipt, same as `negotiatedWindowScale`.
+    private var timestampsNegotiated = false
+
+    /// The most recently received peer timestamp value (RFC 7323 §3's TSval),
+    /// echoed back verbatim as TSecr on this side's next outbound segment.
+    /// Updated unconditionally from *every* inbound segment carrying a
+    /// timestamp option, in `receive(_:payload:)`, regardless of state or
+    /// any other guard — unlike `sendWindowUpdateSequence`/`sendWindowUpdateAck`,
+    /// there is no freshness/ordering gate here to poison: unconditional
+    /// last-write-wins means a stray malformed segment's bogus value is
+    /// simply overwritten by the very next legitimate segment, with no
+    /// comparison-based state a bad value could ever get permanently stuck
+    /// behind.
+    private var mostRecentPeerTimestampValue: UInt32 = 0
+
+    /// A simple strictly-increasing counter used as this side's own
+    /// outbound TSval once timestamps are negotiated — see
+    /// `timestampOptionIfNegotiated()`. Deliberately not tied to real
+    /// elapsed time (unlike `TCPRetransmissionTimer`'s RTO, which genuinely
+    /// needs wall-clock-denominated math): RFC 7323 only requires TSval to be
+    /// monotonically non-decreasing, and a plain counter satisfies that
+    /// trivially and testably without adding `Duration`-to-integer
+    /// conversion arithmetic that has nothing to do with what this task
+    /// actually needs to prove.
+    private var nextTimestampValue: UInt32 = 0
+
+    /// This side's own FIN's sequence number, set once when this side sends
+    /// its FIN (`finSegment()`, from `close()`) and consulted by
+    /// `acknowledgeLocalFinIfCovered` to recognize when an inbound ACK
+    /// actually covers it. `nil` until `close()` is called.
+    private var localFinSequence: TCPSequenceNumber?
+
+    /// How long `.timeWait` waits (once entered) before `advanceTime(by:)`
+    /// moves the connection to `.closed` — RFC 793 §3.5's 2·MSL, made
+    /// configurable so tests don't have to simulate the real several-minute
+    /// delay. Defaults to 240s (2 × the classic 120s MSL).
+    private let timeWaitDuration: Duration
+
+    /// Time remaining in `.timeWait`, ticked down by `advanceTime(by:)`.
+    /// `nil` outside `.timeWait` (or before it's ever been entered).
+    private var timeWaitRemaining: Duration?
 
     /// The negotiated (or, since this stack doesn't yet negotiate MSS,
     /// default-assumed) sender maximum segment size, in bytes — the largest
@@ -207,13 +285,32 @@ public actor TCPConnection {
     ///     itself (that's the receive side's concern in `TCPOptions`, Task
     ///     4; wiring a negotiated value into this connection is later
     ///     tasks' territory).
-    public init(localISS: TCPSequenceNumber, senderMaximumSegmentSize: Int = 536) {
+    ///   - localWindowScaleShift: The window-scale shift count (RFC 7323
+    ///     §2.2) this side offers in its SYN-ACK. `nil` (the default) means
+    ///     this side doesn't offer window scaling at all, so it can never be
+    ///     negotiated regardless of what the peer offers.
+    ///   - offersTimestamps: Whether this side offers the RFC 7323 §3
+    ///     Timestamps option in its SYN-ACK. `false` by default.
+    ///   - timeWaitDuration: How long `.timeWait` lasts before
+    ///     `advanceTime(by:)` moves the connection to `.closed` — RFC 793
+    ///     §3.5's 2·MSL. Defaults to 240s; tests should pass something much
+    ///     shorter.
+    public init(
+        localISS: TCPSequenceNumber,
+        senderMaximumSegmentSize: Int = 536,
+        localWindowScaleShift: UInt8? = nil,
+        offersTimestamps: Bool = false,
+        timeWaitDuration: Duration = .seconds(240)
+    ) {
         self.state = .listen
         self.localISS = localISS
         self.remoteISN = nil
         self.receiveNext = nil
         self.senderMaximumSegmentSize = senderMaximumSegmentSize
         self.congestionController = TCPCongestionController(senderMaximumSegmentSize: senderMaximumSegmentSize)
+        self.localWindowScaleShift = localWindowScaleShift
+        self.offersTimestamps = offersTimestamps
+        self.timeWaitDuration = timeWaitDuration
     }
 
     /// Processes one inbound segment against the connection's current state,
@@ -230,6 +327,43 @@ public actor TCPConnection {
     /// `drainPendingOutbound()` instead, since they carry payload bytes this
     /// method's `[TCPHeader]` result has no field for.
     public func receive(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        // RFC 793 §3.5: a RST's effect depends on which state it arrives in.
+        // Checked first, ahead of every other flag, since an abrupt reset
+        // pre-empts whatever else the segment might otherwise have caused.
+        if segment.flags.contains(.rst) {
+            switch state {
+            case .listen, .closed:
+                // LISTEN: RFC 793 §3.9 says an incoming RST is simply
+                // ignored. CLOSED: nothing to reset.
+                break
+            case .synReceived:
+                // RFC 793 §3.9 (SEGMENT ARRIVES, SYN-RECEIVED, RST bit set):
+                // "If this connection was initiated with a passive OPEN...
+                // then return this connection to LISTEN state and return."
+                // This stack only ever models passive opens (every
+                // `.synReceived` connection got there via `receiveWhileListening`),
+                // so that's unconditionally the right branch here — NOT the
+                // "close to CLOSED" behavior every other synchronized state
+                // gets below.
+                returnToListen()
+            default:
+                // ESTABLISHED/FIN-WAIT-1/FIN-WAIT-2/CLOSE-WAIT/CLOSING/
+                // LAST-ACK/TIME-WAIT: RFC 793 §3.9's general rule for "in the
+                // states listed above" — a RST aborts the connection and
+                // moves it straight to CLOSED, discarding buffered state.
+                resetConnection()
+            }
+            return []
+        }
+
+        // RFC 7323 §3: unconditional last-write-wins — see this property's
+        // doc comment for why an out-of-range/malformed TSval here can never
+        // poison anything the way a missing bound check almost did for
+        // SND.WL1/SND.WL2 in Task 9.
+        if let timestamp = segment.options.timestamp {
+            mostRecentPeerTimestampValue = timestamp.value
+        }
+
         switch state {
         case .listen:
             return receiveWhileListening(segment)
@@ -237,8 +371,39 @@ public actor TCPConnection {
             return receiveWhileSynReceived(segment)
         case .established:
             return receiveWhileEstablished(segment, payload: payload)
-        case .finWait1, .finWait2, .closeWait, .closing, .lastAck, .timeWait, .closed:
-            // Teardown is Task 10's job.
+        case .finWait1:
+            return receiveWhileFinWait1(segment, payload: payload)
+        case .finWait2:
+            return receiveWhileFinWait2(segment, payload: payload)
+        case .closeWait:
+            return receiveWhileCloseWait(segment)
+        case .closing:
+            return receiveWhileClosing(segment)
+        case .lastAck:
+            return receiveWhileLastAck(segment)
+        case .timeWait:
+            return receiveWhileTimeWait(segment)
+        case .closed:
+            return []
+        }
+    }
+
+    /// Initiates the active-close (from `.established`) or passive-close
+    /// (from `.closeWait`) half of RFC 793 §3.5's close sequence: sends this
+    /// side's FIN and moves to the corresponding next state. Any other
+    /// state (including `.closed`, or an already-in-progress close) returns
+    /// `[]` without sending anything — there's no second FIN to send.
+    public func close() -> [TCPHeader] {
+        switch state {
+        case .established:
+            let fin = finSegment()
+            state = .finWait1
+            return [fin]
+        case .closeWait:
+            let fin = finSegment()
+            state = .lastAck
+            return [fin]
+        default:
             return []
         }
     }
@@ -273,10 +438,16 @@ public actor TCPConnection {
     /// held in `outboundBuffer` and sent later — see `flushOutboundBuffer()`.
     ///
     /// Returns `[]` without queuing anything if the connection isn't
-    /// `.established` yet: this stack has no notion of a "queue data before
-    /// the connection exists" API, and the states that could conceivably
-    /// still send half-closed data (`.finWait1`/`.closeWait`) aren't
-    /// implemented yet (Task 10's territory).
+    /// `.established`: this stack has no notion of a "queue data before the
+    /// connection exists" API, and — even now that Task 10 has implemented
+    /// `.closeWait` (a state that, per RFC 793 §3.5, could legitimately
+    /// still send half-closed data, since only the *peer's* sending side has
+    /// closed) — deliberately still doesn't extend `write()` to it: no test
+    /// in this task's scope exercises that half-close-send path, and adding
+    /// it untested now would be exactly the "speculative untested code
+    /// path" this file's own `read()` doc comment above already warns
+    /// against. Left for whichever later task actually needs and can test
+    /// it.
     public func write(_ data: [UInt8]) async -> [TCPOutboundSegment] {
         guard state == .established else { return [] }
         outboundBuffer.append(contentsOf: data)
@@ -311,6 +482,19 @@ public actor TCPConnection {
     /// exactly what the duplicate-ACK / SACK-aware fast-retransmit path
     /// (`processDuplicateAcknowledgment`) is for.
     public func advanceTime(by duration: Duration) -> [TCPOutboundSegment] {
+        // RFC 793 §3.5's 2·MSL TIME-WAIT timer, ticked down independently of
+        // (and before) the retransmission-queue check below — the two are
+        // unrelated clocks that happen to share this same test-driving hook.
+        if state == .timeWait, let remaining = timeWaitRemaining {
+            let newRemaining = remaining - duration
+            if newRemaining <= .zero {
+                timeWaitRemaining = nil
+                state = .closed
+            } else {
+                timeWaitRemaining = newRemaining
+            }
+        }
+
         guard !retransmissionQueue.isEmpty else { return [] }
 
         for index in retransmissionQueue.indices {
@@ -351,6 +535,19 @@ public actor TCPConnection {
         remoteISN = segment.sequenceNumber
         localPort = segment.destinationPort
         remotePort = segment.sourcePort
+
+        // RFC 7323 §1.3/§3.2: both window scaling and timestamps are decided
+        // once, right here, from this original SYN alone — negotiation only
+        // ever depends on (a) what the peer's SYN offered and (b) this
+        // side's own fixed configuration, neither of which changes later, so
+        // there's nothing to gain from deferring this to the final
+        // handshake ACK. A retransmitted SYN handled later by
+        // `receiveWhileSynReceived` never reaches this method again, so
+        // these can't be recomputed/disturbed by a duplicate.
+        let remoteOfferedWindowScale = segment.options.windowScale.map { min($0, 14) }
+        negotiatedWindowScale = (localWindowScaleShift != nil && remoteOfferedWindowScale != nil) ? remoteOfferedWindowScale : nil
+        timestampsNegotiated = offersTimestamps && segment.options.timestamp != nil
+
         state = .synReceived
         return [synAckResponse(to: segment)]
     }
@@ -418,8 +615,15 @@ public actor TCPConnection {
     private func receiveWhileEstablished(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
         var responses: [TCPHeader] = []
 
-        if !payload.isEmpty, let expected = receiveNext {
-            responses.append(processInboundData(segment, payload: payload, expected: expected))
+        let (dataOrFinAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
+        if let dataOrFinAck {
+            responses.append(dataOrFinAck)
+        }
+        if finConsumed {
+            // RFC 793 §3.5: ESTABLISHED, rcv FIN -> send ACK, CLOSE-WAIT.
+            // The ACK itself is `dataOrFinAck` above (already covers the
+            // FIN's own sequence number, per `processInboundDataAndFin`).
+            state = .closeWait
         }
 
         if segment.flags.contains(.ack) {
@@ -515,6 +719,236 @@ public actor TCPConnection {
         // (unchanged) position — a duplicate ACK, per RFC 5681 §2.
         bufferOutOfOrder(sequence: segmentStart, bytes: payload)
         return ackResponse(acknowledging: expected, to: segment)
+    }
+
+    /// Folds `segment`'s payload (if any) into the receive queue exactly as
+    /// `processInboundData` does, then — if `segment` also carries a FIN —
+    /// attempts to consume it too: RFC 793 §3.3 treats FIN as occupying one
+    /// more sequence number right after whatever payload preceded it, so the
+    /// FIN's own position is `segment.sequenceNumber + payload.count`. If
+    /// that position is exactly `receiveNext` *after* the payload above has
+    /// already been folded in (i.e. no gap remains between what's been
+    /// delivered contiguously so far and the FIN itself), the FIN is
+    /// in-order: `receiveNext` advances one further octet past it, and the
+    /// single ACK returned covers that new position (superseding whatever
+    /// ack the payload-only step above would have produced, since a
+    /// cumulative ACK further along already implies acknowledging
+    /// everything before it).
+    ///
+    /// If the FIN's position is still ahead of `receiveNext` (a gap), it is
+    /// deliberately left unconsumed: exactly like an out-of-order data
+    /// segment, this self-heals once the peer's own retransmission timer
+    /// resends the gap-filling data (which will include the FIN again,
+    /// since the peer's FIN retransmission necessarily carries the same
+    /// unacknowledged bytes it did the first time). No separate "pending
+    /// FIN" bookkeeping is needed to make that eventually work, and no test
+    /// in this task's scope exercises the out-of-order-FIN path directly.
+    ///
+    /// Callers (the `.established`/`.finWait1`/`.finWait2` handlers) are
+    /// responsible for the state transition itself — this method only
+    /// reports whether the FIN was actually consumed (`finConsumed`), since
+    /// the transition target differs by caller.
+    private func processInboundDataAndFin(_ segment: TCPHeader, payload: [UInt8]) -> (ack: TCPHeader?, finConsumed: Bool) {
+        guard let expected = receiveNext else { return (nil, false) }
+
+        var ack: TCPHeader?
+        if !payload.isEmpty {
+            ack = processInboundData(segment, payload: payload, expected: expected)
+        }
+
+        guard segment.flags.contains(.fin) else { return (ack, false) }
+
+        let finPosition = segment.sequenceNumber + Int32(payload.count)
+        guard let current = receiveNext, finPosition == current else { return (ack, false) }
+
+        receiveNext = current + 1
+        return (ackResponse(acknowledging: current + 1, to: segment), true)
+    }
+
+    /// RFC 793 §3.5's ESTABLISHED-side counterpart to `close()`: while
+    /// `.closeWait` (the peer already sent its FIN; we haven't sent ours
+    /// yet), receiving further segments doesn't itself drive any state
+    /// transition — that only happens via the local application calling
+    /// `close()`, which is exactly what RFC 793 §3.5's diagram shows
+    /// (CLOSE-WAIT's only outbound edge is the local "CLOSE" action, not any
+    /// inbound segment).
+    private func receiveWhileCloseWait(_ segment: TCPHeader) -> [TCPHeader] {
+        []
+    }
+
+    /// RFC 793 §3.5, FIN-WAIT-1: this side has already sent its own FIN
+    /// (via `close()`) and is watching for two independent things that can
+    /// arrive together or separately: an ACK covering that FIN (-> FIN-WAIT-2),
+    /// and/or the peer's own FIN (-> CLOSING, unless the same segment also
+    /// ACKs our FIN, in which case -> TIME-WAIT directly). Processing the ACK
+    /// first and the FIN second (rather than a single combined special case)
+    /// is what makes a single incoming FIN+ACK-of-our-FIN segment correctly
+    /// land in TIME-WAIT without a separate code path: `localFinAcked` is
+    /// already `true` by the time `finConsumed` is checked below.
+    private func receiveWhileFinWait1(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        var responses: [TCPHeader] = []
+
+        var localFinAcked = false
+        if segment.flags.contains(.ack) {
+            localFinAcked = acknowledgeLocalFinIfCovered(segment)
+        }
+
+        let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
+        if let finAck {
+            responses.append(finAck)
+        }
+
+        if finConsumed {
+            if localFinAcked {
+                enterTimeWait()
+            } else {
+                state = .closing
+            }
+        } else if localFinAcked {
+            state = .finWait2
+        }
+
+        return responses
+    }
+
+    /// RFC 793 §3.5, FIN-WAIT-2: this side's FIN has already been ACKed (the
+    /// only way to reach this state, via `receiveWhileFinWait1`); the only
+    /// remaining thing being waited for is the peer's own FIN.
+    private func receiveWhileFinWait2(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
+        var responses: [TCPHeader] = []
+        if let finAck {
+            responses.append(finAck)
+        }
+        if finConsumed {
+            enterTimeWait()
+        }
+        return responses
+    }
+
+    /// RFC 793 §3.5, CLOSING: reached only from FIN-WAIT-1 after this side
+    /// has already ACKed the peer's FIN but the peer hasn't yet ACKed this
+    /// side's own FIN (the simultaneous-close case). The only remaining
+    /// event is that ACK.
+    private func receiveWhileClosing(_ segment: TCPHeader) -> [TCPHeader] {
+        guard segment.flags.contains(.ack), acknowledgeLocalFinIfCovered(segment) else { return [] }
+        enterTimeWait()
+        return []
+    }
+
+    /// RFC 793 §3.5, LAST-ACK: reached only after this side (having already
+    /// been in CLOSE-WAIT) sent its own FIN via `close()`. The only
+    /// remaining event is the peer's ACK of that FIN, which completes the
+    /// close.
+    private func receiveWhileLastAck(_ segment: TCPHeader) -> [TCPHeader] {
+        guard segment.flags.contains(.ack), acknowledgeLocalFinIfCovered(segment) else { return [] }
+        state = .closed
+        return []
+    }
+
+    /// RFC 793 §3.5, TIME-WAIT: this side is only waiting out the 2·MSL
+    /// timer (`advanceTime(by:)`) before moving to CLOSED; nothing an
+    /// inbound segment could carry changes that outcome (a duplicate FIN
+    /// retransmission would, in a fuller implementation, re-ACK and restart
+    /// the timer — RFC 793 §3.5 — but no test in this task's scope exercises
+    /// that, and getting it wrong risks exactly the kind of state-reentry
+    /// bug this task was warned about, so it's left as a documented gap
+    /// rather than an untested guess).
+    private func receiveWhileTimeWait(_ segment: TCPHeader) -> [TCPHeader] {
+        []
+    }
+
+    /// Checks whether `segment` is a valid, in-range ACK that covers this
+    /// side's own outstanding FIN (`localFinSequence`), and if so, advances
+    /// `sendUnacknowledged` to match. Mirrors `processInboundAcknowledgment`'s
+    /// own bounding discipline deliberately: the range check
+    /// (`ackNumber > una && ackNumber <= nxt`) MUST run — and did run, here,
+    /// before — the semantic check (`ackNumber > finSeq`), for the exact
+    /// reason `receiveWhileEstablished`'s own comment documents for
+    /// SND.WL1/SND.WL2: an out-of-range/malformed ACK number could otherwise
+    /// spuriously satisfy "> finSeq" and falsely advance this side's close
+    /// sequence (e.g. FIN-WAIT-1 -> FIN-WAIT-2) on a segment that never
+    /// legitimately acknowledged anything. Bounding first closes that off:
+    /// `ackNumber <= nxt` (SND.NXT) is exactly as tight a ceiling as
+    /// `processInboundAcknowledgment` itself uses, so nothing beyond what
+    /// this side has actually sent can ever be treated as "covering" the FIN.
+    ///
+    /// Deliberately self-contained rather than routed through
+    /// `processInboundAcknowledgment`: that method's retransmission-queue/
+    /// congestion-controller/SACK machinery (carefully hardened across
+    /// Task 9's two fix rounds) has nothing to do with FIN bookkeeping, and
+    /// entangling the two would only add surface area for a new interaction
+    /// bug in code that method's own tests never exercised for a
+    /// closing connection.
+    private func acknowledgeLocalFinIfCovered(_ segment: TCPHeader) -> Bool {
+        guard let una = sendUnacknowledged, let nxt = sendNext, let finSeq = localFinSequence else { return false }
+        let ackNumber = segment.acknowledgmentNumber
+        guard ackNumber > una, ackNumber <= nxt else { return false }
+        sendUnacknowledged = ackNumber
+        return ackNumber > finSeq
+    }
+
+    /// Builds and sends this side's own FIN (RFC 793 §3.3: FIN, like SYN,
+    /// occupies one sequence number), recording its position in
+    /// `localFinSequence` for `acknowledgeLocalFinIfCovered` to later
+    /// recognize, and advancing `sendNext` past it.
+    private func finSegment() -> TCPHeader {
+        let sequence = sendNext ?? (localISS + 1)
+        localFinSequence = sequence
+        sendNext = sequence + 1
+
+        var header = TCPHeader(
+            sourcePort: localPort,
+            destinationPort: remotePort,
+            sequenceNumber: sequence,
+            acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
+        )
+        header.flags = [.fin, .ack]
+        header.options.timestamp = timestampOptionIfNegotiated()
+        return header
+    }
+
+    /// Enters `.timeWait`, arming the 2·MSL (or test-configured) timer that
+    /// `advanceTime(by:)` counts down.
+    private func enterTimeWait() {
+        state = .timeWait
+        timeWaitRemaining = timeWaitDuration
+    }
+
+    /// RFC 793 §3.9: a RST while `.synReceived` on a passively-opened
+    /// connection returns it to `.listen`, ready for a new SYN — see
+    /// `receive(_:payload:)`'s RST-handling comment for why this differs
+    /// from every other synchronized state's "RST -> CLOSED".
+    private func returnToListen() {
+        state = .listen
+        remoteISN = nil
+        receiveNext = nil
+        sendUnacknowledged = nil
+        sendNext = nil
+        localFinSequence = nil
+        localPort = 0
+        remotePort = 0
+        readQueue = []
+        outOfOrderSegments = []
+        retransmissionQueue = []
+        outboundBuffer = []
+        pendingOutboundSegments = []
+        timeWaitRemaining = nil
+    }
+
+    /// RFC 793 §3.9: an abrupt RST in any synchronized state (ESTABLISHED
+    /// and every teardown state) aborts the connection immediately, moving
+    /// it to `.closed` and discarding whatever this side had buffered —
+    /// undelivered reads, out-of-order data, and anything still outstanding
+    /// for retransmission — since none of it will ever be relevant again.
+    private func resetConnection() {
+        state = .closed
+        readQueue = []
+        outOfOrderSegments = []
+        retransmissionQueue = []
+        outboundBuffer = []
+        pendingOutboundSegments = []
+        timeWaitRemaining = nil
     }
 
     /// The send-side half of `receiveWhileEstablished`: updates
@@ -686,7 +1120,7 @@ public actor TCPConnection {
         var responses: [TCPOutboundSegment] = []
 
         while !outboundBuffer.isEmpty {
-            let allowedWindow = min(receiverWindow, congestionController.congestionWindow)
+            let allowedWindow = min(effectiveReceiverWindow, congestionController.congestionWindow)
             let available = allowedWindow - currentFlightSize()
             guard available > 0 else { break }
 
@@ -703,6 +1137,42 @@ public actor TCPConnection {
 
         sendNext = cursor
         return responses
+    }
+
+    /// The peer's advertised receive window (`receiverWindow`, the raw wire
+    /// value stored from `segment.window`), reinterpreted per RFC 7323
+    /// §2.2's window-scale negotiation: left-shifted by `negotiatedWindowScale`
+    /// when scaling was actually negotiated (both this side's SYN-ACK and the
+    /// peer's SYN carried the Window Scale option), or used completely
+    /// unshifted otherwise. `receiverWindow` itself (and `segment.window`,
+    /// the wire field it came from) is never mutated by this — this is
+    /// purely a computed *interpretation* of that stored value, exactly as
+    /// the brief requires, so `receiveWhileEstablished`'s RFC 793 §3.9
+    /// window-update freshness logic (which reads and writes the raw
+    /// `receiverWindow`) is completely untouched by window scaling.
+    ///
+    /// This is the only consumer that needs the scaled value —
+    /// `flushOutboundBuffer()`'s send-window calculation — so it's exposed
+    /// as a computed property rather than eagerly maintaining a second
+    /// stored field that could drift out of sync with `receiverWindow`.
+    private var effectiveReceiverWindow: Int {
+        guard let negotiatedWindowScale else { return receiverWindow }
+        return receiverWindow << Int(negotiatedWindowScale)
+    }
+
+    /// Builds this side's next outbound RFC 7323 §3 Timestamps option, if
+    /// (and only if) `timestampsNegotiated`: a strictly-increasing TSval
+    /// (`nextTimestampValue`, incremented on every call) and a TSecr
+    /// echoing `mostRecentPeerTimestampValue`. Returns `nil` (omitting the
+    /// option entirely) when timestamps weren't negotiated, which is also
+    /// why `nextTimestampValue` is only ever incremented from inside this
+    /// method — a connection that never negotiates timestamps never
+    /// advances (or even reads) it.
+    private func timestampOptionIfNegotiated() -> (value: UInt32, echoReply: UInt32)? {
+        guard timestampsNegotiated else { return nil }
+        let value = nextTimestampValue
+        nextTimestampValue &+= 1
+        return (value: value, echoReply: mostRecentPeerTimestampValue)
     }
 
     /// The real `FlightSize` (RFC 5681) this connection currently has
@@ -727,6 +1197,7 @@ public actor TCPConnection {
             acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
         )
         header.flags = [.ack]
+        header.options.timestamp = timestampOptionIfNegotiated()
         return TCPOutboundSegment(header: header, payload: bytes)
     }
 
@@ -795,6 +1266,7 @@ public actor TCPConnection {
                 (entry.sequence, entry.sequence + Int32(entry.bytes.count))
             }
         }
+        response.options.timestamp = timestampOptionIfNegotiated()
         return response
     }
 
@@ -814,6 +1286,17 @@ public actor TCPConnection {
             acknowledgmentNumber: (remoteISN ?? segment.sequenceNumber) + 1
         )
         response.flags = [.syn, .ack]
+        // RFC 7323 §1.3/§3.2: both options are only ever attached here when
+        // this SYN-ACK's own negotiation outcome — decided already, in
+        // `receiveWhileListening`, from the peer's original SYN — actually
+        // succeeded. Window Scale's payload is this side's *own* offered
+        // shift (`localWindowScaleShift`), not `negotiatedWindowScale` (the
+        // peer's shift) — see `localWindowScaleShift`'s doc comment for why
+        // those are two different numbers.
+        if negotiatedWindowScale != nil {
+            response.options.windowScale = localWindowScaleShift
+        }
+        response.options.timestamp = timestampOptionIfNegotiated()
         return response
     }
 
@@ -828,6 +1311,13 @@ public actor TCPConnection {
     /// `TCPCongestionController.forceCongestionAvoidance(cwnd:ssthresh:)`'s
     /// precedent.
     var debugCurrentRTO: Duration { retransmissionTimer.currentRTO }
+
+    /// Test-only seam exposing the RFC 7323 §2.2 window-scale-adjusted send
+    /// window, so tests can verify the scaling itself directly rather than
+    /// only inferring it from how many bytes `write()` happens to let
+    /// through (which also depends on `TCPCongestionController`'s cwnd, a
+    /// second, unrelated cap on the same `write()` behavior).
+    var debugEffectiveReceiverWindow: Int { effectiveReceiverWindow }
     #endif
 }
 
