@@ -152,8 +152,12 @@ public struct IPv4Header: Sendable, Equatable {
     /// and inserting a correct header checksum.
     ///
     /// - Parameter payloadLength: The length of the payload that will follow
-    ///   this header; `totalLength` in the output is `20 + payloadLength`.
-    ///   Defaults to `0`, in which case `self.totalLength` is used as-is.
+    ///   this header; when non-negative, `totalLength` in the output is
+    ///   `20 + payloadLength`. Defaults to `-1`, a sentinel meaning
+    ///   "not specified" — in that case `self.totalLength` is used as-is.
+    ///   (`self.totalLength` is typically already correct when constructing
+    ///   a header for a known payload; pass `payloadLength` explicitly when
+    ///   assembling a header before the final payload length is known.)
     public func serialize(payloadLength: Int = -1) -> [UInt8] {
         var b = [UInt8](repeating: 0, count: 20)
 
