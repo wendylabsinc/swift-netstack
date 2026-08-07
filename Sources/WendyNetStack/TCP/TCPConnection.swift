@@ -256,6 +256,21 @@ public actor TCPConnection {
     /// them with `drainPendingOutbound()`.
     private var pendingOutboundSegments: [TCPOutboundSegment] = []
 
+    /// Whether `close()` has been called but this side's FIN hasn't been
+    /// emitted yet, because `outboundBuffer` still held bytes the send
+    /// window couldn't admit.
+    ///
+    /// RFC 793 §3.5's CLOSE is defined as "queue this until all preceding
+    /// SENDs have been segmentized, then form a FIN segment and send it" —
+    /// the FIN takes the sequence number *after* all queued data, so emitting
+    /// it while data is still buffered would tell the peer the stream ended
+    /// at a sequence number covering bytes it will never receive. The
+    /// connection therefore stays `.established`/`.closeWait` until the
+    /// buffer drains (blocking further `write()`s, since the application has
+    /// already said it's done sending), and `emitFinIfFullyFlushed()` sends
+    /// the FIN the moment it does.
+    private var closeRequested = false
+
     /// A segment this side sent that hasn't been fully acknowledged yet.
     private struct OutstandingSegment {
         /// This segment's first sequence number.
@@ -263,6 +278,11 @@ public actor TCPConnection {
         /// The actual payload bytes, needed to rebuild the segment if it has
         /// to be retransmitted.
         var bytes: [UInt8]
+        /// Whether this entry is this side's own FIN rather than a data
+        /// segment. A FIN occupies one sequence number of its own (RFC 793
+        /// §3.3) despite carrying no payload bytes, and has to be rebuilt as
+        /// a FIN — not as a zero-length data segment — if it's retransmitted.
+        var carriesFin: Bool = false
         /// Time elapsed (accumulated via `advanceTime(by:)`) since this
         /// segment was last (re)sent. Compared against
         /// `retransmissionTimer.currentRTO` to decide when it's overdue, and
@@ -278,6 +298,18 @@ public actor TCPConnection {
         /// retransmission, so its `timeSinceSend` must never be fed to
         /// `TCPRetransmissionTimer.recordRoundTrip(_:)` as an RTT sample.
         var wasRetransmitted: Bool = false
+
+        /// How many sequence numbers this entry occupies: its payload
+        /// length, plus one for a FIN (RFC 793 §3.3).
+        var sequenceLength: Int32 {
+            Int32(bytes.count) + (carriesFin ? 1 : 0)
+        }
+
+        /// One past this entry's last sequence number — the acknowledgment
+        /// number a peer has to reach for this entry to be fully covered.
+        var sequenceEnd: TCPSequenceNumber {
+            sequenceStart + sequenceLength
+        }
     }
 
     /// Creates a connection in `.listen` state (a passive open, RFC 793
@@ -442,11 +474,11 @@ public actor TCPConnection {
         case .finWait2:
             return receiveWhileFinWait2(segment, payload: payload)
         case .closeWait:
-            return receiveWhileCloseWait(segment)
+            return receiveWhileCloseWait(segment, payload: payload)
         case .closing:
-            return receiveWhileClosing(segment)
+            return receiveWhileClosing(segment, payload: payload)
         case .lastAck:
-            return receiveWhileLastAck(segment)
+            return receiveWhileLastAck(segment, payload: payload)
         case .timeWait:
             return receiveWhileTimeWait(segment)
         case .closed:
@@ -455,23 +487,61 @@ public actor TCPConnection {
     }
 
     /// Initiates the active-close (from `.established`) or passive-close
-    /// (from `.closeWait`) half of RFC 793 §3.5's close sequence: sends this
-    /// side's FIN and moves to the corresponding next state. Any other
-    /// state (including `.closed`, or an already-in-progress close) returns
-    /// `[]` without sending anything — there's no second FIN to send.
+    /// (from `.closeWait`) half of RFC 793 §3.5's close sequence: flushes
+    /// whatever `write()` accepted but the send window hadn't admitted yet,
+    /// then sends this side's FIN and moves to the corresponding next state.
+    /// Any other state (including `.closed`) returns `[]` without sending
+    /// anything — there's no second FIN to send.
+    ///
+    /// RFC 793 §3.5 defines CLOSE as "queue this until all preceding SENDs
+    /// have been segmentized, then form a FIN segment and send it". If the
+    /// send window can't admit everything still buffered, this returns `[]`
+    /// (or just the newly-flushed data, via `drainPendingOutbound()`) and
+    /// records that a close is pending; the FIN is emitted — also via
+    /// `drainPendingOutbound()` — the moment a later inbound ACK opens
+    /// enough window for the buffer to drain. Either way, no byte `write()`
+    /// accepted is ever dropped, and the FIN never claims a sequence number
+    /// covering data the peer won't receive.
+    ///
+    /// Data segments freed up by that flush carry payload, which this
+    /// method's `[TCPHeader]` result has no field for, so they go to
+    /// `pendingOutboundSegments` — the same channel
+    /// `processInboundAcknowledgment` already uses.
     public func close() -> [TCPHeader] {
+        guard state == .established || state == .closeWait else { return [] }
+        closeRequested = true
+        pendingOutboundSegments += flushOutboundBuffer()
+        guard let fin = emitFinIfFullyFlushed() else { return [] }
+        return [fin]
+    }
+
+    /// Emits this side's FIN and makes the corresponding state transition —
+    /// but only once a close has actually been requested AND every byte
+    /// `write()` accepted has been handed to `retransmissionQueue`. See
+    /// `closeRequested`.
+    ///
+    /// Called from `close()` itself (the common case, where the buffer was
+    /// already empty or drained in one go) and from
+    /// `processInboundAcknowledgment` right after its own flush, which is
+    /// the only other place `outboundBuffer` can shrink.
+    private func emitFinIfFullyFlushed() -> TCPHeader? {
+        guard closeRequested, outboundBuffer.isEmpty else { return nil }
         switch state {
         case .established:
-            let fin = finSegment()
             state = .finWait1
-            return [fin]
         case .closeWait:
-            let fin = finSegment()
             state = .lastAck
-            return [fin]
         default:
-            return []
+            // A close that was still pending when the connection left
+            // ESTABLISHED/CLOSE-WAIT by some route other than sending a FIN
+            // — in practice a RST, which moves straight to `.closed` and
+            // clears `closeRequested` via `resetConnection()` anyway. Every
+            // remaining state has either already sent its FIN or been
+            // aborted, so there is nothing to send here.
+            return nil
         }
+        closeRequested = false
+        return finSegment()
     }
 
     /// Returns, and clears, whatever in-order bytes have been delivered but
@@ -514,8 +584,15 @@ public actor TCPConnection {
     /// path" this file's own `read()` doc comment above already warns
     /// against. Left for whichever later task actually needs and can test
     /// it.
+    ///
+    /// Also returns `[]` once `close()` has been called: the application has
+    /// declared it has nothing further to send, and RFC 793 §3.5's CLOSE
+    /// fixes this side's FIN at the sequence number after everything already
+    /// queued — accepting more data afterwards would either strand it behind
+    /// a FIN that has already been sent, or (worse) move the FIN's sequence
+    /// number after the peer has already seen it.
     public func write(_ data: [UInt8]) async -> [TCPOutboundSegment] {
-        guard state == .established else { return [] }
+        guard state == .established, !closeRequested else { return [] }
         outboundBuffer.append(contentsOf: data)
         return flushOutboundBuffer()
     }
@@ -560,6 +637,14 @@ public actor TCPConnection {
                 timeWaitRemaining = newRemaining
             }
         }
+
+        // A closed connection has nothing left to retransmit *to*. The
+        // queue is cleared on every route into `.closed` (`resetConnection()`
+        // for an abrupt RST, `discardSendState()` for a graceful close), so
+        // this guard is belt-and-braces — but it is what makes "advanceTime
+        // after CLOSED emits nothing" true by construction rather than by
+        // every clearing site having remembered.
+        guard state != .closed else { return [] }
 
         guard !retransmissionQueue.isEmpty else { return [] }
 
@@ -824,55 +909,50 @@ public actor TCPConnection {
         }
 
         if segment.flags.contains(.ack) {
-            // RFC 793 §3.9's window-update rule is scoped to segments whose
-            // SEG.ACK is actually in this side's valid range, "SND.UNA <
-            // SEG.ACK <= SND.NXT" — this stack additionally treats
-            // SEG.ACK == SND.UNA (a duplicate ACK) as in-range too, matching
-            // `processInboundAcknowledgment`'s own duplicate-ACK handling
-            // just below, which treats that case as legitimate rather than
-            // out-of-range.
-            //
-            // This range check MUST run before (and gate) the freshness
-            // check below, not after calling `processInboundAcknowledgment`
-            // — an out-of-range SEG.ACK (e.g. a corrupted/adversarial
-            // segment whose SEG.ACK is nowhere near SND.NXT) would otherwise
-            // still get to compare its SEG.SEQ against `sendWindowUpdateSequence`
-            // and, since that SEG.SEQ is essentially arbitrary, very likely
-            // "win" the freshness check and overwrite
-            // `sendWindowUpdateSequence`/`sendWindowUpdateAck` with equally
-            // out-of-range values — permanently poisoning them, since a real
-            // segment's gradually-advancing SEG.SEQ would then almost never
-            // exceed that bogus value again.
-            // `processInboundAcknowledgment`'s later rejection of the same
-            // out-of-range ACK (for retransmission-queue purposes) happens
-            // too late to undo that: the poisoning above would already have
-            // committed.
-            if let una = sendUnacknowledged, let nxt = sendNext,
-                segment.acknowledgmentNumber >= una, segment.acknowledgmentNumber <= nxt
-            {
-                // RFC 793 §3.9's window-update freshness rule: only accept
-                // this segment's window as the new `receiverWindow` if it's
-                // at least as fresh as whatever last updated it (`SND.WL1 <
-                // SEG.SEQ`, or the `SND.WL2 <= SEG.ACK` tie-break when
-                // `SEG.SEQ == SND.WL1`). Without this check, a
-                // reordered/delayed segment carrying a smaller window could
-                // clobber a more recent update and incorrectly throttle
-                // `write()`/`flushOutboundBuffer()` based on stale
-                // information. Comparisons go through `TCPSequenceNumber`'s
-                // operators (never raw `UInt32`) so this stays correct
-                // across sequence-number wraparound.
-                if segment.sequenceNumber > sendWindowUpdateSequence
-                    || (segment.sequenceNumber == sendWindowUpdateSequence && segment.acknowledgmentNumber >= sendWindowUpdateAck)
-                {
-                    receiverWindow = Int(segment.window)
-                    sendWindowUpdateSequence = segment.sequenceNumber
-                    sendWindowUpdateAck = segment.acknowledgmentNumber
-                }
-            }
             processInboundAcknowledgment(segment, payload: payload)
         }
 
         return responses
+    }
+
+    /// RFC 793 §3.9's window-update rule: record `segment`'s advertised
+    /// window as the peer's current receive window, together with the
+    /// SND.WL1/SND.WL2 pair identifying which segment said so.
+    ///
+    /// Callers MUST have already bounded SEG.ACK to this side's valid range
+    /// (`SND.UNA <= SEG.ACK <= SND.NXT`) — that's why this is only ever
+    /// invoked from inside `processInboundAcknowledgment`, after its own
+    /// range guard, and never directly from a state handler. An out-of-range
+    /// SEG.ACK (e.g. a corrupted/adversarial segment whose SEG.ACK is
+    /// nowhere near SND.NXT) would otherwise still get to compare its
+    /// SEG.SEQ against `sendWindowUpdateSequence` and, since that SEG.SEQ is
+    /// essentially arbitrary, very likely "win" the freshness check below and
+    /// overwrite SND.WL1/SND.WL2 with equally out-of-range values —
+    /// permanently poisoning them, since a real segment's
+    /// gradually-advancing SEG.SEQ would then almost never exceed that bogus
+    /// value again.
+    ///
+    /// (Note that the §3.9 acceptability test in `receive(_:payload:)` does
+    /// *not* subsume this: it bounds SEG.SEQ, and says nothing whatsoever
+    /// about SEG.ACK. A segment can sit squarely inside the receive window
+    /// and still carry a nonsense acknowledgment number.)
+    ///
+    /// The freshness rule itself — `SND.WL1 < SEG.SEQ`, or the
+    /// `SND.WL2 <= SEG.ACK` tie-break when `SEG.SEQ == SND.WL1` — stops a
+    /// reordered/delayed segment carrying a smaller window from clobbering a
+    /// more recent update and incorrectly throttling
+    /// `write()`/`flushOutboundBuffer()` on stale information. Comparisons
+    /// go through `TCPSequenceNumber`'s operators (never raw `UInt32`), so
+    /// this stays correct across sequence-number wraparound.
+    private func updateSendWindow(from segment: TCPHeader) {
+        guard segment.sequenceNumber > sendWindowUpdateSequence
+            || (segment.sequenceNumber == sendWindowUpdateSequence && segment.acknowledgmentNumber >= sendWindowUpdateAck)
+        else {
+            return
+        }
+        receiverWindow = Int(segment.window)
+        sendWindowUpdateSequence = segment.sequenceNumber
+        sendWindowUpdateAck = segment.acknowledgmentNumber
     }
 
     /// The receive-side half of `receiveWhileEstablished`: in-order data is
@@ -964,13 +1044,24 @@ public actor TCPConnection {
 
     /// RFC 793 §3.5's ESTABLISHED-side counterpart to `close()`: while
     /// `.closeWait` (the peer already sent its FIN; we haven't sent ours
-    /// yet), receiving further segments doesn't itself drive any state
-    /// transition — that only happens via the local application calling
-    /// `close()`, which is exactly what RFC 793 §3.5's diagram shows
-    /// (CLOSE-WAIT's only outbound edge is the local "CLOSE" action, not any
-    /// inbound segment).
-    private func receiveWhileCloseWait(_ segment: TCPHeader) -> [TCPHeader] {
-        []
+    /// yet), no inbound segment drives a state transition — that only
+    /// happens via the local application calling `close()`, which is exactly
+    /// what RFC 793 §3.5's diagram shows (CLOSE-WAIT's only outbound edge is
+    /// the local "CLOSE" action).
+    ///
+    /// The *send* side is very much still live here, though: only the peer's
+    /// direction of the stream has closed, so inbound ACKs still acknowledge
+    /// this side's outstanding data, still feed the congestion controller and
+    /// RTT estimator, and — if `close()` is already pending on a window that
+    /// hadn't opened yet — can still be what finally drains
+    /// `outboundBuffer` and releases this side's FIN. Discarding them
+    /// wholesale (as this handler used to) left `retransmissionQueue` and
+    /// `currentFlightSize()` permanently inflated for the rest of the
+    /// connection's life.
+    private func receiveWhileCloseWait(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        guard segment.flags.contains(.ack) else { return [] }
+        processInboundAcknowledgment(segment, payload: payload)
+        return []
     }
 
     /// RFC 793 §3.5, FIN-WAIT-1: this side has already sent its own FIN
@@ -987,7 +1078,13 @@ public actor TCPConnection {
 
         var localFinAcked = false
         if segment.flags.contains(.ack) {
-            localFinAcked = acknowledgeLocalFinIfCovered(segment)
+            // MUST be evaluated before `processInboundAcknowledgment` runs:
+            // that method advances SND.UNA to SEG.ACK, after which the
+            // `SEG.ACK > SND.UNA` bound below could no longer distinguish a
+            // real new acknowledgment from a duplicate. See
+            // `segmentAcknowledgesLocalFin`'s own doc comment.
+            localFinAcked = segmentAcknowledgesLocalFin(segment)
+            processInboundAcknowledgment(segment, payload: payload)
         }
 
         let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
@@ -1012,6 +1109,15 @@ public actor TCPConnection {
     /// only way to reach this state, via `receiveWhileFinWait1`); the only
     /// remaining thing being waited for is the peer's own FIN.
     private func receiveWhileFinWait2(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        // This side's FIN is already acknowledged, but data sent *before* it
+        // may not be (the peer's ACK of the FIN is cumulative and therefore
+        // covers it, but a partial ACK could have moved this connection here
+        // with a genuinely-outstanding tail). Either way the send side stays
+        // managed for as long as the connection exists.
+        if segment.flags.contains(.ack) {
+            processInboundAcknowledgment(segment, payload: payload)
+        }
+
         let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
         var responses: [TCPHeader] = []
         if let finAck {
@@ -1027,8 +1133,11 @@ public actor TCPConnection {
     /// has already ACKed the peer's FIN but the peer hasn't yet ACKed this
     /// side's own FIN (the simultaneous-close case). The only remaining
     /// event is that ACK.
-    private func receiveWhileClosing(_ segment: TCPHeader) -> [TCPHeader] {
-        guard segment.flags.contains(.ack), acknowledgeLocalFinIfCovered(segment) else { return [] }
+    private func receiveWhileClosing(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        guard segment.flags.contains(.ack) else { return [] }
+        let localFinAcked = segmentAcknowledgesLocalFin(segment)
+        processInboundAcknowledgment(segment, payload: payload)
+        guard localFinAcked else { return [] }
         enterTimeWait()
         return []
     }
@@ -1037,9 +1146,13 @@ public actor TCPConnection {
     /// been in CLOSE-WAIT) sent its own FIN via `close()`. The only
     /// remaining event is the peer's ACK of that FIN, which completes the
     /// close.
-    private func receiveWhileLastAck(_ segment: TCPHeader) -> [TCPHeader] {
-        guard segment.flags.contains(.ack), acknowledgeLocalFinIfCovered(segment) else { return [] }
+    private func receiveWhileLastAck(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        guard segment.flags.contains(.ack) else { return [] }
+        let localFinAcked = segmentAcknowledgesLocalFin(segment)
+        processInboundAcknowledgment(segment, payload: payload)
+        guard localFinAcked else { return [] }
         state = .closed
+        discardSendState()
         return []
     }
 
@@ -1055,9 +1168,8 @@ public actor TCPConnection {
         []
     }
 
-    /// Checks whether `segment` is a valid, in-range ACK that covers this
-    /// side's own outstanding FIN (`localFinSequence`), and if so, advances
-    /// `sendUnacknowledged` to match. Mirrors `processInboundAcknowledgment`'s
+    /// Whether `segment` is a valid, in-range ACK that covers this side's own
+    /// outstanding FIN (`localFinSequence`). Mirrors `processInboundAcknowledgment`'s
     /// own bounding discipline deliberately: the range check
     /// (`ackNumber > una && ackNumber <= nxt`) MUST run — and did run, here,
     /// before — the semantic check (`ackNumber > finSeq`), for the exact
@@ -1070,34 +1182,52 @@ public actor TCPConnection {
     /// `processInboundAcknowledgment` itself uses, so nothing beyond what
     /// this side has actually sent can ever be treated as "covering" the FIN.
     ///
-    /// Deliberately self-contained rather than routed through
-    /// `processInboundAcknowledgment`: that method's retransmission-queue/
-    /// congestion-controller/SACK machinery (carefully hardened across
-    /// Task 9's two fix rounds) has nothing to do with FIN bookkeeping, and
-    /// entangling the two would only add surface area for a new interaction
-    /// bug in code that method's own tests never exercised for a
-    /// closing connection.
-    private func acknowledgeLocalFinIfCovered(_ segment: TCPHeader) -> Bool {
+    /// **Deliberately non-mutating**, and deliberately evaluated *before*
+    /// `processInboundAcknowledgment` in every caller. This used to advance
+    /// `sendUnacknowledged` itself, because it was the only send-side
+    /// processing any close state did; now that all five close states route
+    /// their ACKs through `processInboundAcknowledgment` (which advances
+    /// SND.UNA, drains `retransmissionQueue`, and feeds the congestion
+    /// controller and RTT estimator), doing so here as well would either
+    /// double-advance SND.UNA or — worse — leave `processInboundAcknowledgment`
+    /// seeing `SEG.ACK == SND.UNA` and misreading a perfectly good new
+    /// acknowledgment as a duplicate ACK, spuriously driving fast retransmit.
+    private func segmentAcknowledgesLocalFin(_ segment: TCPHeader) -> Bool {
         guard let una = sendUnacknowledged, let nxt = sendNext, let finSeq = localFinSequence else { return false }
         let ackNumber = segment.acknowledgmentNumber
         guard ackNumber > una, ackNumber <= nxt else { return false }
-        sendUnacknowledged = ackNumber
         return ackNumber > finSeq
     }
 
     /// Builds and sends this side's own FIN (RFC 793 §3.3: FIN, like SYN,
     /// occupies one sequence number), recording its position in
-    /// `localFinSequence` for `acknowledgeLocalFinIfCovered` to later
-    /// recognize, and advancing `sendNext` past it.
+    /// `localFinSequence` for `segmentAcknowledgesLocalFin` to later
+    /// recognize, advancing `sendNext` past it, and — like every other
+    /// sequence-consuming segment this side sends — queuing it for
+    /// retransmission.
+    ///
+    /// That last part matters more for a FIN than for anything else: in
+    /// FIN-WAIT-1 and LAST-ACK the FIN is typically the *only* thing in
+    /// flight, so if it isn't in `retransmissionQueue` a single dropped FIN
+    /// leaves the connection wedged forever — no FIN retransmission, no
+    /// FIN-WAIT-2 idle timeout, and no reaping in `IPStack`.
     private func finSegment() -> TCPHeader {
         let sequence = sendNext ?? (localISS + 1)
         localFinSequence = sequence
         sendNext = sequence + 1
+        retransmissionQueue.append(OutstandingSegment(sequenceStart: sequence, bytes: [], carriesFin: true))
+        return finHeader(sequenceStart: sequence)
+    }
 
+    /// Builds the wire form of this side's FIN at `sequenceStart`, without
+    /// touching `localFinSequence`/`sendNext`/`retransmissionQueue` — so a
+    /// retransmission (`retransmitEntry(at:)`) rebuilds the identical segment
+    /// rather than consuming a second sequence number.
+    private func finHeader(sequenceStart: TCPSequenceNumber) -> TCPHeader {
         var header = TCPHeader(
             sourcePort: localPort,
             destinationPort: remotePort,
-            sequenceNumber: sequence,
+            sequenceNumber: sequenceStart,
             acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
         )
         header.flags = [.fin, .ack]
@@ -1134,10 +1264,27 @@ public actor TCPConnection {
     private static let advertisedWindow: UInt16 = .max
 
     /// Enters `.timeWait`, arming the 2·MSL (or test-configured) timer that
-    /// `advanceTime(by:)` counts down.
+    /// `advanceTime(by:)` counts down, and discarding this side's send state.
+    ///
+    /// Reaching TIME-WAIT means both FINs have been sent *and* acknowledged,
+    /// so by definition nothing outstanding remains that a peer could still
+    /// want. Clearing here mirrors what `resetConnection()` has always done
+    /// for the abrupt (RST) path, and is what stops `advanceTime(by:)` from
+    /// retransmitting already-acknowledged data for the rest of the 2·MSL
+    /// wait.
     private func enterTimeWait() {
         state = .timeWait
         timeWaitRemaining = timeWaitDuration
+        discardSendState()
+    }
+
+    /// Drops everything this side was still tracking for transmission.
+    /// Called on every graceful route into `.timeWait`/`.closed`, alongside
+    /// the abrupt-close equivalent inside `resetConnection()`.
+    private func discardSendState() {
+        retransmissionQueue = []
+        outboundBuffer = []
+        closeRequested = false
     }
 
     /// RFC 793 §3.9: a RST while `.synReceived` on a passively-opened
@@ -1159,6 +1306,7 @@ public actor TCPConnection {
         outboundBuffer = []
         pendingOutboundSegments = []
         timeWaitRemaining = nil
+        closeRequested = false
     }
 
     /// RFC 793 §3.9: an abrupt RST in any synchronized state (ESTABLISHED
@@ -1174,6 +1322,7 @@ public actor TCPConnection {
         outboundBuffer = []
         pendingOutboundSegments = []
         timeWaitRemaining = nil
+        closeRequested = false
     }
 
     /// The send-side half of `receiveWhileEstablished`: updates
@@ -1210,6 +1359,19 @@ public actor TCPConnection {
         // past `sendNext`, violating SND.UNA <= SND.NXT.
         guard ackNumber <= nxt else { return }
 
+        // RFC 793 §3.9 applies the window update in ESTABLISHED, FIN-WAIT-1,
+        // FIN-WAIT-2, CLOSE-WAIT, CLOSING and LAST-ACK alike — i.e. exactly
+        // the set of states that route their ACKs through this method — so
+        // it lives here rather than in `receiveWhileEstablished`, which is
+        // where it used to sit (and where the four close states could never
+        // reach it). The `>= una` lower bound deliberately includes
+        // SEG.ACK == SND.UNA, a duplicate ACK, matching the duplicate-ACK
+        // handling just below that treats that case as legitimate rather
+        // than out-of-range.
+        if ackNumber >= una {
+            updateSendWindow(from: segment)
+        }
+
         guard ackNumber > una else {
             guard payload.isEmpty, ackNumber == una, !retransmissionQueue.isEmpty else {
                 return
@@ -1224,7 +1386,10 @@ public actor TCPConnection {
         var newlyAckedBytes = 0
         var sampledRoundTrip: Duration?
 
-        while let first = retransmissionQueue.first, first.sequenceStart + Int32(first.bytes.count) <= ackNumber {
+        // `sequenceEnd` (not `sequenceStart + bytes.count`) so that a queued
+        // FIN — which occupies one sequence number while carrying no payload
+        // — is only removed by an ACK that actually covers it.
+        while let first = retransmissionQueue.first, first.sequenceEnd <= ackNumber {
             retransmissionQueue.removeFirst()
             newlyAckedBytes += first.bytes.count
             if !first.wasRetransmitted, sampledRoundTrip == nil {
@@ -1232,7 +1397,9 @@ public actor TCPConnection {
             }
         }
 
-        if let first = retransmissionQueue.first, ackNumber > first.sequenceStart {
+        // A FIN entry can never reach here: its span is exactly one sequence
+        // number, so any `ackNumber` past its start already covered it above.
+        if let first = retransmissionQueue.first, !first.carriesFin, ackNumber > first.sequenceStart {
             // A partial ACK of the new head-of-queue segment (e.g. only part
             // of a SACK-retransmitted segment was actually needed) — trim
             // the acknowledged prefix rather than dropping the whole entry.
@@ -1252,6 +1419,14 @@ public actor TCPConnection {
         }
 
         pendingOutboundSegments += flushOutboundBuffer()
+        // The flush above is the only place outside `close()` where
+        // `outboundBuffer` shrinks, so it's the only place a close that was
+        // waiting on the send window can become sendable. Ordered after the
+        // flush, never before: the FIN must take the sequence number
+        // *following* everything that flush just queued.
+        if let fin = emitFinIfFullyFlushed() {
+            pendingOutboundSegments.append(TCPOutboundSegment(header: fin, payload: []))
+        }
     }
 
     /// RFC 5681 §3.2's fast-retransmit trigger: on the 3rd consecutive
@@ -1300,8 +1475,7 @@ public actor TCPConnection {
         var responses: [TCPOutboundSegment] = []
         for index in retransmissionQueue.indices {
             let entry = retransmissionQueue[index]
-            let entryEnd = entry.sequenceStart + Int32(entry.bytes.count)
-            guard !isFullyCovered(entry.sequenceStart, entryEnd, by: validSackBlocks) else { continue }
+            guard !isFullyCovered(entry.sequenceStart, entry.sequenceEnd, by: validSackBlocks) else { continue }
             responses.append(retransmitEntry(at: index))
         }
         return responses
@@ -1330,6 +1504,12 @@ public actor TCPConnection {
         retransmissionQueue[index].wasRetransmitted = true
         retransmissionQueue[index].timeSinceSend = .zero
         let entry = retransmissionQueue[index]
+        // A queued FIN has to be rebuilt as a FIN, not as the zero-length
+        // data segment `dataSegment` would produce — which would carry no
+        // sequence-consuming flag at all and so could never be acknowledged.
+        if entry.carriesFin {
+            return TCPOutboundSegment(header: finHeader(sequenceStart: entry.sequenceStart), payload: [])
+        }
         return dataSegment(sequenceStart: entry.sequenceStart, bytes: entry.bytes)
     }
 

@@ -43,6 +43,65 @@ import Testing
         let received = try await runLoopback(faultMode: .duplicate(at: 50), payload: payload)
         #expect(received == payload)
     }
+
+    /// The close-sequence counterpart to the four transfer tests above, and
+    /// the single test the final whole-branch review called for by name: the
+    /// close path had never been driven end to end against a real peer, only
+    /// against hand-built segments in unit tests, which is why three separate
+    /// send-side defects survived there. `close()` is called while the vast
+    /// majority of the payload is still sitting in the client's outbound
+    /// buffer, unsendable under the current send window -- the exact shape
+    /// that used to silently discard it.
+    @Test func `close after a large write delivers every byte, closes both sides, and leaves no timer work behind`() async throws {
+        let payload = (0..<(256 * 1024)).map { UInt8($0 % 256) }
+        let (client, server) = try await connectedPair(timeWaitDuration: .milliseconds(100))
+        let harness = LoopbackHarness(client: client, server: server, faultMode: .none)
+
+        await harness.seedInitialClientSegments(await client.write(payload))
+        await harness.closeClient()
+
+        var received: [UInt8] = []
+        var iterations = 0
+        while true {
+            let clientState = await client.state
+            let serverState = await server.state
+            if clientState == .closed, serverState == .closed { break }
+
+            iterations += 1
+            guard iterations < 200_000 else {
+                throw LoopbackStalledError(receivedSoFar: received.count, expected: payload.count)
+            }
+
+            if let chunk = await harness.pumpAndRead(), !chunk.isEmpty {
+                received.append(contentsOf: chunk)
+                continue
+            }
+            // The peer application's half of a graceful close: once it has
+            // seen the client's FIN, it closes too (RFC 793 §3.5's CLOSE-WAIT
+            // -> LAST-ACK edge, which no inbound segment can drive on its own).
+            if serverState == .closeWait {
+                await harness.closeServer()
+                continue
+            }
+            if await harness.hasSegmentsInFlight() == false {
+                // Nothing in either queue: only a timer can still make
+                // progress -- a retransmission on either side, or the
+                // client's 2*MSL TIME-WAIT countdown.
+                await harness.advanceClientTime(by: .seconds(2))
+                await harness.advanceServerTime(by: .seconds(2))
+            }
+        }
+
+        // (a) every byte `write()` accepted actually arrived, before either
+        //     side declared the connection over.
+        #expect(received == payload)
+        // (b) both sides completed the close.
+        #expect(await client.state == .closed)
+        #expect(await server.state == .closed)
+        // (c) nothing is left ticking on either side.
+        #expect(await client.advanceTime(by: .seconds(60)).isEmpty)
+        #expect(await server.advanceTime(by: .seconds(60)).isEmpty)
+    }
 }
 
 /// Drives a full clean-network loopback transfer of `payload` from a freshly
@@ -112,9 +171,11 @@ private func runLoopback(faultMode: LoopbackHarness.FaultMode, payload: [UInt8])
 /// (server) side in Task 10, and this task's job is proving correct byte-
 /// stream delivery and fault recovery, not re-proving option negotiation on
 /// a code path (active-open) Task 10 never touched.
-private func connectedPair() async throws -> (client: TCPConnection, server: TCPConnection) {
-    let client = TCPConnection(localISS: TCPSequenceNumber(1_000))
-    let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000))
+private func connectedPair(
+    timeWaitDuration: Duration = .seconds(240)
+) async throws -> (client: TCPConnection, server: TCPConnection) {
+    let client = TCPConnection(localISS: TCPSequenceNumber(1_000), timeWaitDuration: timeWaitDuration)
+    let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000), timeWaitDuration: timeWaitDuration)
 
     let syn = await client.openActively(localPort: 50_000, remotePort: 80)
     let synAckResponses = await server.receive(syn, payload: [])
@@ -222,6 +283,29 @@ private actor LoopbackHarness {
         for segment in retransmissions {
             clientToServer.append(contentsOf: applyFault(segment))
         }
+    }
+
+    /// Advances the server's clock, enqueuing whatever it retransmits. The
+    /// server -> client direction is never faulted (see this type's doc
+    /// comment), so unlike `advanceClientTime` this bypasses `applyFault`.
+    func advanceServerTime(by duration: Duration) async {
+        serverToClient.append(contentsOf: await server.advanceTime(by: duration))
+    }
+
+    /// The local application on the client side calling `close()`. Its FIN
+    /// may come back immediately (buffer already drained) or later via
+    /// `drainPendingOutbound()` once an inbound ACK opens enough window --
+    /// `pumpAndRead` picks up the latter automatically.
+    func closeClient() async {
+        for header in await client.close() {
+            clientToServer.append(contentsOf: applyFault(TCPOutboundSegment(header: header, payload: [])))
+        }
+    }
+
+    /// The server application's own `close()`, completing the graceful
+    /// close from CLOSE-WAIT.
+    func closeServer() async {
+        serverToClient.append(contentsOf: await server.close().map { TCPOutboundSegment(header: $0, payload: []) })
     }
 
     /// Whether either direction's queue currently holds an undelivered

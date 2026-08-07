@@ -239,6 +239,138 @@ import Testing
         #expect(await connection.state == .finWait2)  // the legitimate ack still works afterward
     }
 
+    @Test func `close() defers the FIN until window-blocked data has actually been sent`() async throws {
+        // RFC 793 §3.5 defines CLOSE as "queue this until all preceding
+        // SENDs have been segmentized, then form a FIN segment and send it".
+        // Emitting the FIN while `outboundBuffer` still holds data would put
+        // it at a sequence number covering bytes the peer never receives --
+        // a clean-looking stream termination with a silent hole in it.
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
+
+        // The peer advertises only a 10-byte window, so only the first of
+        // the two 10-byte chunks below can go out.
+        var smallWindow = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
+        smallWindow.flags = [.ack]
+        smallWindow.window = 10
+        _ = await connection.receive(smallWindow, payload: [])
+
+        let written = await connection.write(Array(0..<20).map { UInt8($0) })
+        #expect(written.count == 1)
+        #expect(written[0].payload == Array(0..<10).map { UInt8($0) })
+
+        let immediate = await connection.close()
+        #expect(immediate.isEmpty)  // no FIN yet
+        #expect(await connection.state == .established)
+
+        // The peer acknowledges the first chunk and reopens its window.
+        var ackAndReopen = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1011))
+        ackAndReopen.flags = [.ack]
+        ackAndReopen.window = 65535
+        _ = await connection.receive(ackAndReopen, payload: [])
+
+        let released = await connection.drainPendingOutbound()
+        #expect(released.count == 2)
+        #expect(released[0].header.sequenceNumber == TCPSequenceNumber(1011))
+        #expect(released[0].payload == Array(10..<20).map { UInt8($0) })  // not one byte dropped
+        #expect(released[1].header.flags.contains(.fin))
+        #expect(released[1].header.sequenceNumber == TCPSequenceNumber(1021))  // *after* the data
+        #expect(await connection.state == .finWait1)
+    }
+
+    @Test func `close-wait keeps processing acks and releases a pending FIN once the window reopens`() async throws {
+        // The passive-close half of the same defect: `.closeWait` used to
+        // discard every inbound segment outright, so an ACK arriving there
+        // neither drained the retransmission queue nor reopened the send
+        // window -- and a close pending on that window could never complete.
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
+
+        var smallWindow = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
+        smallWindow.flags = [.ack]
+        smallWindow.window = 10
+        _ = await connection.receive(smallWindow, payload: [])
+
+        _ = await connection.write(Array(0..<20).map { UInt8($0) })
+
+        var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
+        peerFin.flags = [.fin, .ack]
+        _ = await connection.receive(peerFin, payload: [])
+        #expect(await connection.state == .closeWait)
+
+        let immediate = await connection.close()
+        #expect(immediate.isEmpty)
+        #expect(await connection.state == .closeWait)
+
+        var ackAndReopen = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1011))
+        ackAndReopen.flags = [.ack]
+        ackAndReopen.window = 65535
+        _ = await connection.receive(ackAndReopen, payload: [])
+
+        let released = await connection.drainPendingOutbound()
+        #expect(released.count == 2)
+        #expect(released[0].payload == Array(10..<20).map { UInt8($0) })
+        #expect(released[1].header.flags.contains(.fin))
+        #expect(await connection.state == .lastAck)
+    }
+
+    @Test func `a lost FIN is retransmitted once the RTO elapses`() async throws {
+        // RFC 793 requires the FIN to be retransmitted like any other
+        // sequence-consuming segment. It used never to be queued at all, so
+        // in FIN-WAIT-1 / LAST-ACK -- where it is typically the only thing in
+        // flight -- a single dropped FIN wedged the connection forever.
+        let connection = try await establishedConnection()
+
+        let fin = await connection.close()
+        #expect(fin.count == 1)
+        #expect(await connection.state == .finWait1)
+
+        let retransmitted = await connection.advanceTime(by: .seconds(2))
+        #expect(retransmitted.count == 1)
+        #expect(retransmitted[0].header.flags.contains(.fin))
+        #expect(retransmitted[0].header.sequenceNumber == TCPSequenceNumber(1001))
+        #expect(retransmitted[0].payload.isEmpty)
+    }
+
+    @Test func `an ack received while closing drains the retransmission queue instead of retransmitting forever`() async throws {
+        // `processInboundAcknowledgment` used to be reachable only from
+        // `.established`, so data acknowledged during the close sequence
+        // stayed queued -- and `advanceTime` happily retransmitted it on
+        // every RTO, from FIN-WAIT-2, TIME-WAIT and CLOSED alike.
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
+        let written = await connection.write(Array(0..<10).map { UInt8($0) })
+        #expect(written.count == 1)
+
+        _ = await connection.close()
+        #expect(await connection.state == .finWait1)
+
+        var ackOfEverything = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1012))
+        ackOfEverything.flags = [.ack]
+        ackOfEverything.window = 65535
+        _ = await connection.receive(ackOfEverything, payload: [])
+        #expect(await connection.state == .finWait2)
+
+        #expect(await connection.advanceTime(by: .seconds(10)).isEmpty)
+    }
+
+    @Test func `entering time-wait discards outstanding send state and advanceTime stays silent through closed`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10, timeWaitDuration: .seconds(1))
+        _ = await connection.write(Array(0..<10).map { UInt8($0) })
+        _ = await connection.close()
+
+        // A single segment that both acknowledges everything this side sent
+        // (data + FIN) and carries the peer's own FIN: FIN-WAIT-1 straight
+        // to TIME-WAIT.
+        var combined = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1012))
+        combined.flags = [.fin, .ack]
+        combined.window = 65535
+        _ = await connection.receive(combined, payload: [])
+        #expect(await connection.state == .timeWait)
+        #expect(await connection.advanceTime(by: .milliseconds(500)).isEmpty)
+
+        _ = await connection.advanceTime(by: .milliseconds(600))
+        #expect(await connection.state == .closed)
+        #expect(await connection.advanceTime(by: .seconds(60)).isEmpty)
+    }
+
     @Test func `an inbound RST while established immediately closes the connection and discards outstanding send state`() async throws {
         let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         let written = await connection.write(Array(0..<10).map { UInt8($0) })
