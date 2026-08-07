@@ -103,6 +103,28 @@ public actor TCPConnection {
     /// RTO/congestion/SACK wiring, not window scaling).
     private var receiverWindow: Int = Int(UInt16.max)
 
+    /// SND.WL1 (RFC 793 §3.2): the sequence number of the segment that most
+    /// recently updated `receiverWindow`. Tracked (together with
+    /// `sendWindowUpdateAck` below) so that `receiveWhileEstablished` can
+    /// apply RFC 793 §3.9's window-update freshness rule before overwriting
+    /// `receiverWindow` — `SND.WL1 < SEG.SEQ`, or the `SND.WL2 <= SEG.ACK`
+    /// tie-break when `SEG.SEQ == SND.WL1` — which prevents a
+    /// reordered/delayed segment carrying a stale, smaller window from
+    /// clobbering a more recent update and incorrectly throttling
+    /// `write()`/`flushOutboundBuffer()`.
+    ///
+    /// Initialized to the peer's ISN (one less than the first
+    /// established-state segment's sequence number) when the handshake
+    /// completes, so the very first post-handshake window update is always
+    /// accepted as fresh. `TCPSequenceNumber(0)` until then, though nothing
+    /// reads it before `.established` (this field is only consulted from
+    /// `receiveWhileEstablished`).
+    private var sendWindowUpdateSequence = TCPSequenceNumber(0)
+
+    /// SND.WL2 (RFC 793 §3.2): the acknowledgment number of the segment that
+    /// most recently updated `receiverWindow` — see `sendWindowUpdateSequence`.
+    private var sendWindowUpdateAck = TCPSequenceNumber(0)
+
     /// The negotiated (or, since this stack doesn't yet negotiate MSS,
     /// default-assumed) sender maximum segment size, in bytes — the largest
     /// chunk `write()` will ever put in one outbound segment, and the value
@@ -375,6 +397,12 @@ public actor TCPConnection {
         // `synAckResponse(to:)`) occupied sequence number `localISS` itself.
         sendUnacknowledged = localISS + 1
         sendNext = localISS + 1
+        // Baseline SND.WL1/SND.WL2 at the peer's ISN so the first
+        // established-state window update (whose SEG.SEQ will be >= ISN + 1)
+        // is always accepted as fresh by `receiveWhileEstablished`'s RFC 793
+        // §3.9 freshness check.
+        sendWindowUpdateSequence = remoteISN ?? segment.sequenceNumber
+        sendWindowUpdateAck = TCPSequenceNumber(0)
         return []
     }
 
@@ -395,7 +423,23 @@ public actor TCPConnection {
         }
 
         if segment.flags.contains(.ack) {
-            receiverWindow = Int(segment.window)
+            // RFC 793 §3.9's window-update rule: only accept this segment's
+            // window as the new `receiverWindow` if it's at least as fresh as
+            // whatever last updated it (`SND.WL1 < SEG.SEQ`, or the
+            // `SND.WL2 <= SEG.ACK` tie-break when `SEG.SEQ == SND.WL1`).
+            // Without this check, a reordered/delayed segment carrying a
+            // smaller window could clobber a more recent update and
+            // incorrectly throttle `write()`/`flushOutboundBuffer()` based on
+            // stale information. Comparisons go through `TCPSequenceNumber`'s
+            // operators (never raw `UInt32`) so this stays correct across
+            // sequence-number wraparound.
+            if segment.sequenceNumber > sendWindowUpdateSequence
+                || (segment.sequenceNumber == sendWindowUpdateSequence && segment.acknowledgmentNumber >= sendWindowUpdateAck)
+            {
+                receiverWindow = Int(segment.window)
+                sendWindowUpdateSequence = segment.sequenceNumber
+                sendWindowUpdateAck = segment.acknowledgmentNumber
+            }
             processInboundAcknowledgment(segment, payload: payload)
         }
 
@@ -554,21 +598,33 @@ public actor TCPConnection {
     /// the peer just reported fully covers its byte range — i.e. only
     /// genuinely-missing data is resent, not every unacknowledged segment
     /// still sitting in `retransmissionQueue`.
+    ///
+    /// Before trusting any block, discards ones whose `right` edge lies
+    /// beyond `SND.NXT` (`sendNext`) — a legitimate peer can never SACK data
+    /// this side hasn't sent yet, so a block claiming otherwise is
+    /// malformed/adversarial. Without this check, such a block could cause a
+    /// genuinely-missing range to be (wrongly) treated as covered by
+    /// `isFullyCovered` and silently skipped instead of retransmitted.
     private func retransmitMissingRanges(sackBlocks: [(TCPSequenceNumber, TCPSequenceNumber)]) -> [TCPOutboundSegment] {
-        guard !sackBlocks.isEmpty else { return [] }
+        guard !sackBlocks.isEmpty, let nxt = sendNext else { return [] }
+
+        let validSackBlocks = sackBlocks.filter { _, right in right <= nxt }
 
         var responses: [TCPOutboundSegment] = []
         for index in retransmissionQueue.indices {
             let entry = retransmissionQueue[index]
             let entryEnd = entry.sequenceStart + Int32(entry.bytes.count)
-            guard !isFullyCovered(entry.sequenceStart, entryEnd, by: sackBlocks) else { continue }
+            guard !isFullyCovered(entry.sequenceStart, entryEnd, by: validSackBlocks) else { continue }
             responses.append(retransmitEntry(at: index))
         }
         return responses
     }
 
     /// Whether some single SACK block in `sackBlocks` fully contains the
-    /// range `[start, end)`.
+    /// range `[start, end)`. Callers are expected to have already filtered
+    /// `sackBlocks` down to ones trustworthy per RFC 2018 §3 (i.e.
+    /// `right <= SND.NXT` — see `retransmitMissingRanges`) before calling
+    /// this; it does no validation of its own.
     private func isFullyCovered(_ start: TCPSequenceNumber, _ end: TCPSequenceNumber, by sackBlocks: [(TCPSequenceNumber, TCPSequenceNumber)]) -> Bool {
         for (left, right) in sackBlocks {
             if left <= start, end <= right {

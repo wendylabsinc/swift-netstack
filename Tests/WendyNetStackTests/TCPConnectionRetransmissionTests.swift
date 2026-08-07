@@ -149,6 +149,71 @@ import Testing
         let afterAckRTO = await connection.debugCurrentRTO
         #expect(afterAckRTO == backedOffRTO)  // unchanged: no RTT sample was taken from the retransmitted segment
     }
+
+    @Test func `a reordered segment with a smaller window does not shrink receiverWindow below a fresher update`() async {
+        // SMSS=100 keeps cwnd's initial window (4*SMSS=400) above every
+        // receiverWindow value used below, so receiverWindow stays the
+        // binding constraint on write() throughout this test.
+        let connection = try! await establishedConnection(senderMaximumSegmentSize: 100)
+
+        // A fresh window update: SEG.SEQ=700 is greater than the connection's
+        // baseline SND.WL1 (the peer's ISN, 500 -- see `establishedConnection`),
+        // so RFC 793 §3.9's freshness rule accepts it.
+        var freshUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(700), acknowledgmentNumber: .init(1001))
+        freshUpdate.flags = [.ack]
+        freshUpdate.window = 300
+        _ = await connection.receive(freshUpdate, payload: [])
+
+        // A reordered/delayed segment now arrives carrying an OLDER sequence
+        // number (600 < 700) and a much smaller window (10). Per RFC 793
+        // §3.9's window-update rule, SND.WL1 (700, set above) is fresher than
+        // this segment's SEG.SEQ (600), so this must NOT update
+        // receiverWindow.
+        var reordered = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(600), acknowledgmentNumber: .init(1001))
+        reordered.flags = [.ack]
+        reordered.window = 10
+        _ = await connection.receive(reordered, payload: [])
+
+        let sent = await connection.write(Array(repeating: 0xFF, count: 300))
+        let totalBytesSent = sent.reduce(0) { $0 + $1.payload.count }
+        // If the stale/reordered segment had been allowed to clobber
+        // receiverWindow, this would be capped at 10 instead of 300.
+        #expect(totalBytesSent == 300)
+    }
+
+    @Test func `ignores a SACK block whose right edge exceeds SND.NXT and still retransmits the falsely-covered range`() async {
+        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+        // Two 10-byte segments: [1001,1011), [1011,1021). SND.NXT is now 1021.
+        let written = await connection.write(Array(0..<20).map { UInt8($0) })
+        #expect(written.count == 2)
+
+        // The peer's cumulative ACK never advances past 1001 (both segments
+        // remain outstanding), and it reports a SACK block claiming to cover
+        // [1011, 5000) -- a right edge far beyond SND.NXT (1021), which no
+        // legitimate peer could ever report since this side has never sent
+        // anything past sequence number 1021.
+        var dupAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
+        dupAck.flags = [.ack]
+        dupAck.window = 65535
+        dupAck.options.selectiveAcks = [(TCPSequenceNumber(1011), TCPSequenceNumber(5000))]
+
+        _ = await connection.receive(dupAck, payload: [])
+        _ = await connection.receive(dupAck, payload: [])
+        _ = await connection.receive(dupAck, payload: [])  // the 3rd duplicate ACK
+
+        let retransmitted = await connection.drainPendingOutbound()
+        // If the malformed SACK block were trusted, segment 2 [1011,1021)
+        // would be (wrongly) treated as covered and skipped -- only segment 1
+        // would come back. With the fix, the block is discarded entirely
+        // (its right edge exceeds SND.NXT), so both genuinely-outstanding
+        // segments are retransmitted.
+        #expect(retransmitted.count == 2)
+        let sequenceNumbers = retransmitted.map { $0.header.sequenceNumber }
+        #expect(sequenceNumbers.contains(TCPSequenceNumber(1001)))
+        #expect(sequenceNumbers.contains(TCPSequenceNumber(1011)))
+        let secondSegment = retransmitted.first { $0.header.sequenceNumber == TCPSequenceNumber(1011) }
+        #expect(secondSegment?.payload == Array(10..<20).map { UInt8($0) })
+    }
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an
