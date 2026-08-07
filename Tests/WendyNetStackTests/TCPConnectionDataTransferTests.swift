@@ -2,8 +2,8 @@ import Testing
 @testable import WendyNetStack
 
 @Suite struct `tcp connection data transfer` {
-    @Test func `delivers in-order data and generates an ack`() async {
-        let connection = try! await establishedConnection()
+    @Test func `delivers in-order data and generates an ack`() async throws {
+        let connection = try await establishedConnection()
 
         var data = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data.flags = [.ack]
@@ -14,8 +14,8 @@ import Testing
         #expect(response.contains { $0.flags.contains(.ack) && $0.acknowledgmentNumber == TCPSequenceNumber(504) })
     }
 
-    @Test func `buffers an out-of-order segment and generates a duplicate ack instead of delivering it`() async {
-        let connection = try! await establishedConnection()
+    @Test func `buffers an out-of-order segment and generates a duplicate ack instead of delivering it`() async throws {
+        let connection = try await establishedConnection()
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
@@ -26,8 +26,8 @@ import Testing
         #expect(response.contains { $0.acknowledgmentNumber == TCPSequenceNumber(501) })  // still expecting 501, not 512
     }
 
-    @Test func `delivers buffered out-of-order data in order once the gap is filled`() async {
-        let connection = try! await establishedConnection()
+    @Test func `delivers buffered out-of-order data in order once the gap is filled`() async throws {
+        let connection = try await establishedConnection()
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(504), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
@@ -49,8 +49,8 @@ import Testing
     // easy to get wrong (double-delivering bytes, or corrupting the read
     // queue by re-appending them) and isn't exercised by any of the three
     // required tests above.
-    @Test func `discards a fully-duplicate retransmission without re-delivering or corrupting the read queue`() async {
-        let connection = try! await establishedConnection()
+    @Test func `discards a fully-duplicate retransmission without re-delivering or corrupting the read queue`() async throws {
+        let connection = try await establishedConnection()
 
         var data = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data.flags = [.ack]

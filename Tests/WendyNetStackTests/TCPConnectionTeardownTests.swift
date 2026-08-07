@@ -2,7 +2,7 @@ import Testing
 @testable import WendyNetStack
 
 @Suite struct `tcp connection window scaling and timestamps` {
-    @Test func `window scale negotiated when both sides offer it multiplies the effective receive window`() async {
+    @Test func `window scale negotiated when both sides offer it multiplies the effective receive window`() async throws {
         let connection = TCPConnection(localISS: .init(1000), localWindowScaleShift: 2)
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -29,7 +29,7 @@ import Testing
         #expect(await connection.debugEffectiveReceiverWindow == 800)
     }
 
-    @Test func `window scale offered only by the peer -- not by the local side -- is not negotiated`() async {
+    @Test func `window scale offered only by the peer -- not by the local side -- is not negotiated`() async throws {
         let connection = TCPConnection(localISS: .init(1000), localWindowScaleShift: nil)
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -51,7 +51,7 @@ import Testing
         #expect(await connection.debugEffectiveReceiverWindow == 100)
     }
 
-    @Test func `window scale offered only by the local side -- not by the peer -- is not negotiated`() async {
+    @Test func `window scale offered only by the local side -- not by the peer -- is not negotiated`() async throws {
         let connection = TCPConnection(localISS: .init(1000), localWindowScaleShift: 4)
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -73,7 +73,7 @@ import Testing
         #expect(await connection.debugEffectiveReceiverWindow == 100)
     }
 
-    @Test func `timestamp option, once negotiated, is echoed on every subsequent segment with a monotonic value`() async {
+    @Test func `timestamp option, once negotiated, is echoed on every subsequent segment with a monotonic value`() async throws {
         let connection = TCPConnection(localISS: .init(1000), offersTimestamps: true)
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -105,7 +105,7 @@ import Testing
         #expect(secondValue! >= firstValue!)  // monotonically non-decreasing
     }
 
-    @Test func `timestamp is never attached once negotiation fails because the peer's SYN did not offer it`() async {
+    @Test func `timestamp is never attached once negotiation fails because the peer's SYN did not offer it`() async throws {
         let connection = TCPConnection(localISS: .init(1000), offersTimestamps: true)
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -125,8 +125,8 @@ import Testing
 }
 
 @Suite struct `tcp connection close sequence` {
-    @Test func `passive close: peer FIN moves to close-wait, then local close() completes it via last-ack to closed`() async {
-        let connection = try! await establishedConnection()
+    @Test func `passive close: peer FIN moves to close-wait, then local close() completes it via last-ack to closed`() async throws {
+        let connection = try await establishedConnection()
 
         var fin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         fin.flags = [.fin, .ack]
@@ -148,8 +148,8 @@ import Testing
         #expect(await connection.state == .closed)
     }
 
-    @Test func `active close: local close() moves through fin-wait-1/fin-wait-2/time-wait to closed once the timer expires`() async {
-        let connection = try! await establishedConnection(timeWaitDuration: .seconds(1))
+    @Test func `active close: local close() moves through fin-wait-1/fin-wait-2/time-wait to closed once the timer expires`() async throws {
+        let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
 
         let ourFin = await connection.close()
         #expect(await connection.state == .finWait1)
@@ -178,8 +178,8 @@ import Testing
         #expect(await connection.state == .closed)
     }
 
-    @Test func `simultaneous close: both sides send FIN from fin-wait-1, moving through closing to time-wait`() async {
-        let connection = try! await establishedConnection(timeWaitDuration: .seconds(1))
+    @Test func `simultaneous close: both sides send FIN from fin-wait-1, moving through closing to time-wait`() async throws {
+        let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
 
         _ = await connection.close()
         #expect(await connection.state == .finWait1)
@@ -200,14 +200,14 @@ import Testing
         #expect(await connection.state == .timeWait)
     }
 
-    @Test func `a single combined FIN+ACK-of-our-FIN segment while fin-wait-1 goes straight to time-wait`() async {
+    @Test func `a single combined FIN+ACK-of-our-FIN segment while fin-wait-1 goes straight to time-wait`() async throws {
         // Not explicitly named in the brief's test list, but this is the
         // other legitimate way FIN-WAIT-1 can be left (RFC 793 §3.5): a
         // single inbound segment that both ACKs our FIN and carries the
         // peer's own FIN. Verifying it separately from the two-segment
         // "simultaneous close" test above guards against an implementation
         // that only handles the ACK and FIN arriving in separate segments.
-        let connection = try! await establishedConnection(timeWaitDuration: .seconds(1))
+        let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
         _ = await connection.close()
         #expect(await connection.state == .finWait1)
 
@@ -217,14 +217,14 @@ import Testing
         #expect(await connection.state == .timeWait)
     }
 
-    @Test func `an out-of-range ack during fin-wait-1 does not falsely acknowledge our FIN`() async {
+    @Test func `an out-of-range ack during fin-wait-1 does not falsely acknowledge our FIN`() async throws {
         // Mirrors `TCPConnectionRetransmissionTests`' "an out-of-range ack
         // does not poison window-update state" test, applied to the new
         // FIN-acknowledgment guard this task adds: the range check
         // (SND.UNA < SEG.ACK <= SND.NXT) must run *before* the "does this
         // cover our FIN" check, exactly the ordering Task 9 had to learn the
         // hard way for SND.WL1/SND.WL2.
-        let connection = try! await establishedConnection()
+        let connection = try await establishedConnection()
         _ = await connection.close()
         #expect(await connection.state == .finWait1)
 
@@ -239,8 +239,8 @@ import Testing
         #expect(await connection.state == .finWait2)  // the legitimate ack still works afterward
     }
 
-    @Test func `an inbound RST while established immediately closes the connection and discards outstanding send state`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `an inbound RST while established immediately closes the connection and discards outstanding send state`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         let written = await connection.write(Array(0..<10).map { UInt8($0) })
         #expect(written.count == 1)  // now outstanding, tracked for retransmission
 
@@ -256,8 +256,8 @@ import Testing
         #expect(expired.isEmpty)
     }
 
-    @Test func `an inbound RST while established discards buffered out-of-order read state too`() async {
-        let connection = try! await establishedConnection()
+    @Test func `an inbound RST while established discards buffered out-of-order read state too`() async throws {
+        let connection = try await establishedConnection()
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
@@ -272,8 +272,8 @@ import Testing
         #expect(read == nil)
     }
 
-    @Test func `an inbound RST while fin-wait-1 immediately closes the connection`() async {
-        let connection = try! await establishedConnection()
+    @Test func `an inbound RST while fin-wait-1 immediately closes the connection`() async throws {
+        let connection = try await establishedConnection()
         _ = await connection.close()
         #expect(await connection.state == .finWait1)
 
@@ -283,8 +283,8 @@ import Testing
         #expect(await connection.state == .closed)
     }
 
-    @Test func `an inbound RST while close-wait immediately closes the connection`() async {
-        let connection = try! await establishedConnection()
+    @Test func `an inbound RST while close-wait immediately closes the connection`() async throws {
+        let connection = try await establishedConnection()
 
         var fin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         fin.flags = [.fin, .ack]
@@ -297,8 +297,8 @@ import Testing
         #expect(await connection.state == .closed)
     }
 
-    @Test func `an inbound RST while time-wait closes immediately without waiting out the timer`() async {
-        let connection = try! await establishedConnection(timeWaitDuration: .seconds(240))
+    @Test func `an inbound RST while time-wait closes immediately without waiting out the timer`() async throws {
+        let connection = try await establishedConnection(timeWaitDuration: .seconds(240))
         _ = await connection.close()
 
         var ackOfFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
@@ -316,7 +316,7 @@ import Testing
         #expect(await connection.state == .closed)
     }
 
-    @Test func `an inbound RST while listen is ignored, per RFC 793's LISTEN-state rule`() async {
+    @Test func `an inbound RST while listen is ignored, per RFC 793's LISTEN-state rule`() async throws {
         let connection = TCPConnection(localISS: .init(1000))
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(1), acknowledgmentNumber: .init(0))
@@ -326,7 +326,7 @@ import Testing
         #expect(await connection.state == .listen)
     }
 
-    @Test func `an inbound RST while syn-received returns to listen rather than closed, per RFC 793's passive-open rule`() async {
+    @Test func `an inbound RST while syn-received returns to listen rather than closed, per RFC 793's passive-open rule`() async throws {
         let connection = TCPConnection(localISS: .init(1000))
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
@@ -334,6 +334,21 @@ import Testing
         _ = await connection.receive(syn, payload: [])
         #expect(await connection.state == .synReceived)
 
+        // RFC 793 §3.9's sequence check now runs before the RST bit is
+        // honored, in SYN-RECEIVED as much as in any other synchronized
+        // state -- so a RST whose SEG.SEQ falls outside the receive window
+        // (RCV.NXT is 501 here: the peer's ISN of 500, plus one for the SYN;
+        // RCV.WND is this stack's fixed 65535) is dropped outright, and
+        // unlike any other unacceptable segment it isn't even answered with
+        // an ACK.
+        var strayRst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500_000), acknowledgmentNumber: .init(0))
+        strayRst.flags = [.rst]
+        let strayResponse = await connection.receive(strayRst, payload: [])
+        #expect(strayResponse.isEmpty)  // dropped silently, not even an ACK
+        #expect(await connection.state == .synReceived)  // unaffected
+
+        // A RST that *is* inside the receive window still returns this
+        // passively-opened connection to LISTEN, exactly as before.
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(999), acknowledgmentNumber: .init(0))
         rst.flags = [.rst]
         let response = await connection.receive(rst, payload: [])

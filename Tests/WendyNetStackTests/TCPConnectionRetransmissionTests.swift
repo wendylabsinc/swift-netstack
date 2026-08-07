@@ -2,8 +2,8 @@ import Testing
 @testable import WendyNetStack
 
 @Suite struct `tcp connection retransmission` {
-    @Test func `retransmits a segment once its RTO deadline has elapsed, but not before`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `retransmits a segment once its RTO deadline has elapsed, but not before`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         let written = await connection.write(Array(0..<10).map { UInt8($0) })
         #expect(written.count == 1)
         #expect(written[0].header.sequenceNumber == TCPSequenceNumber(1001))
@@ -19,8 +19,8 @@ import Testing
         #expect(expired[0].payload == Array(0..<10).map { UInt8($0) })
     }
 
-    @Test func `three duplicate acks trigger immediate retransmission without waiting for the RTO`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `three duplicate acks trigger immediate retransmission without waiting for the RTO`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         let written = await connection.write(Array(0..<10).map { UInt8($0) })
         #expect(written.count == 1)
 
@@ -40,8 +40,8 @@ import Testing
         #expect(retransmitted[0].payload == Array(0..<10).map { UInt8($0) })
     }
 
-    @Test func `SACK blocks cause only the genuinely-missing range to be retransmitted, not the whole window`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `SACK blocks cause only the genuinely-missing range to be retransmitted, not the whole window`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         // Three 10-byte segments: [1001,1011), [1011,1021), [1021,1031).
         let written = await connection.write(Array(0..<30).map { UInt8($0) })
         #expect(written.count == 3)
@@ -72,11 +72,11 @@ import Testing
         #expect(retransmitted[0].payload == Array(10..<20).map { UInt8($0) })
     }
 
-    @Test func `write never sends more unacknowledged bytes than min(receiverWindow, congestionWindow) allows`() async {
+    @Test func `write never sends more unacknowledged bytes than min(receiverWindow, congestionWindow) allows`() async throws {
         // SMSS=100 keeps cwnd's initial window (4*SMSS=400) well above the
         // receiver window below, so the receiver window is the binding
         // constraint being tested, not congestion control.
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 100)
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 100)
 
         var windowUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         windowUpdate.flags = [.ack]
@@ -88,8 +88,8 @@ import Testing
         #expect(totalBytesSent == 25)  // capped by the 25-byte receiver window, not the 100 requested
     }
 
-    @Test func `generates SACK blocks in the ack when out-of-order data is buffered`() async {
-        let connection = try! await establishedConnection()
+    @Test func `generates SACK blocks in the ack when out-of-order data is buffered`() async throws {
+        let connection = try await establishedConnection()
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
@@ -102,7 +102,7 @@ import Testing
         #expect(sacks[0].1 == TCPSequenceNumber(512))
     }
 
-    @Test func `drops an ack acknowledging bytes never sent instead of corrupting send state`() async {
+    @Test func `drops an ack acknowledging bytes never sent instead of corrupting send state`() async throws {
         // RFC 793 §3.9: "If the ACK acks something not yet sent (SEG.ACK >
         // SND.NXT) then send an ACK, drop the segment, and return." Added
         // during self-review -- not in the brief's required test list, but
@@ -110,7 +110,7 @@ import Testing
         // wrong in a way none of the other tests would catch: it would
         // otherwise incorrectly drain still-outstanding segments out of the
         // retransmission queue and advance SND.UNA past SND.NXT.
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         let written = await connection.write(Array(0..<10).map { UInt8($0) })  // seq [1001,1011)
         #expect(written.count == 1)
 
@@ -127,8 +127,8 @@ import Testing
         #expect(expired[0].header.sequenceNumber == TCPSequenceNumber(1001))
     }
 
-    @Test func `does not sample RTT from a retransmitted segment, per Karn's algorithm`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `does not sample RTT from a retransmitted segment, per Karn's algorithm`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         _ = await connection.write(Array(0..<10).map { UInt8($0) })  // seq [1001,1011)
 
         // Force a timeout + retransmission, which doubles the RTO.
@@ -150,11 +150,11 @@ import Testing
         #expect(afterAckRTO == backedOffRTO)  // unchanged: no RTT sample was taken from the retransmitted segment
     }
 
-    @Test func `a reordered segment with a smaller window does not shrink receiverWindow below a fresher update`() async {
+    @Test func `a reordered segment with a smaller window does not shrink receiverWindow below a fresher update`() async throws {
         // SMSS=100 keeps cwnd's initial window (4*SMSS=400) above every
         // receiverWindow value used below, so receiverWindow stays the
         // binding constraint on write() throughout this test.
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 100)
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 100)
 
         // A fresh window update: SEG.SEQ=700 is greater than the connection's
         // baseline SND.WL1 (the peer's ISN, 500 -- see `establishedConnection`),
@@ -181,8 +181,8 @@ import Testing
         #expect(totalBytesSent == 300)
     }
 
-    @Test func `ignores a SACK block whose right edge exceeds SND.NXT and still retransmits the falsely-covered range`() async {
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 10)
+    @Test func `ignores a SACK block whose right edge exceeds SND.NXT and still retransmits the falsely-covered range`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
         // Two 10-byte segments: [1001,1011), [1011,1021). SND.NXT is now 1021.
         let written = await connection.write(Array(0..<20).map { UInt8($0) })
         #expect(written.count == 2)
@@ -215,11 +215,11 @@ import Testing
         #expect(secondSegment?.payload == Array(10..<20).map { UInt8($0) })
     }
 
-    @Test func `an out-of-range ack does not poison window-update state, and a later legitimate update still applies`() async {
+    @Test func `an out-of-range ack does not poison window-update state, and a later legitimate update still applies`() async throws {
         // SMSS=100 keeps cwnd (initial 4*SMSS=400) comfortably above every
         // receiverWindow value used below, so receiverWindow -- not cwnd --
         // is what's actually being exercised throughout.
-        let connection = try! await establishedConnection(senderMaximumSegmentSize: 100)
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 100)
 
         // A malformed/adversarial ACK: SEG.ACK (999999) is nowhere near
         // SND.NXT (1001, nothing sent yet), and SEG.SEQ (99999) is far ahead

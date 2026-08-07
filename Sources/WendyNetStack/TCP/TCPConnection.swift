@@ -337,9 +337,48 @@ public actor TCPConnection {
     /// `drainPendingOutbound()` instead, since they carry payload bytes this
     /// method's `[TCPHeader]` result has no field for.
     public func receive(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+        // RFC 793 §3.9's *first* processing step for every synchronized
+        // state ("first check sequence number"), and therefore the first
+        // thing this method does — ahead of the RST branch, ahead of the
+        // timestamp update, ahead of the state switch. Everything below this
+        // point may now assume the segment's SEG.SEQ actually falls inside
+        // this side's advertised receive window.
+        //
+        // This is the general rule that Tasks 9 and 10 were compensating for
+        // the absence of, one field at a time: Task 9's SND.WL1/SND.WL2
+        // range guard (`receiveWhileEstablished`) and Task 10's FIN-coverage
+        // range guard (`segmentAcknowledgesLocalFin`) both exist to stop a
+        // segment with an arbitrary SEG.SEQ from poisoning state it has no
+        // business touching. Both of those guards are deliberately KEPT: they
+        // bound SEG.ACK, which this check says nothing about, and a segment
+        // can be perfectly acceptable by SEG.SEQ while still carrying a
+        // nonsense SEG.ACK.
+        if let expected = acceptabilityReceiveNext(),
+            !isDuplicateOpeningSyn(segment),
+            !isAcceptable(segment, payload: payload, receiveNext: expected)
+        {
+            // RFC 793 §3.9: "If an incoming segment is not acceptable, an
+            // acknowledgment should be sent in reply (unless the RST bit is
+            // set, if so drop the segment and return):
+            // <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>. After sending the
+            // acknowledgment, drop the unacceptable segment and return."
+            //
+            // The RST carve-out is the whole reason this check has to run
+            // before the RST branch below rather than beside it: answering an
+            // unacceptable RST with an ACK would make this stack an
+            // amplifier for blind-reset probing, which is exactly what the
+            // §3.9 text (and, far more explicitly, RFC 5961) is guarding
+            // against.
+            if segment.flags.contains(.rst) {
+                return []
+            }
+            return [ackResponse(acknowledging: expected, to: segment)]
+        }
+
         // RFC 793 §3.5: a RST's effect depends on which state it arrives in.
-        // Checked first, ahead of every other flag, since an abrupt reset
-        // pre-empts whatever else the segment might otherwise have caused.
+        // Checked ahead of every other flag (but *after* the acceptability
+        // test above), since an abrupt reset pre-empts whatever else the
+        // segment might otherwise have caused.
         if segment.flags.contains(.rst) {
             switch state {
             case .listen, .closed:
@@ -550,6 +589,82 @@ public actor TCPConnection {
         let pending = pendingOutboundSegments
         pendingOutboundSegments = []
         return pending
+    }
+
+    /// The RCV.NXT to run RFC 793 §3.9's acceptability test against, or `nil`
+    /// for the states §3.9 gives entirely separate processing rules to
+    /// (LISTEN, SYN-SENT, CLOSED) — none of which has a meaningful receive
+    /// window yet, and each of which validates the one segment shape it
+    /// actually accepts in its own handler.
+    ///
+    /// `.synReceived` is included (RFC 793 §3.9 lists SYN-RECEIVED among the
+    /// states the sequence check applies to, and RFC 5961 §3.2 specifically
+    /// wants an inbound RST validated there), but this connection doesn't set
+    /// `receiveNext` until the handshake completes, so RCV.NXT is derived
+    /// from the stored peer ISN — the same `remoteISN + 1` value that
+    /// `receiveWhileSynReceived` will later commit to `receiveNext`, and the
+    /// value this side's own SYN-ACK already acknowledged.
+    private func acceptabilityReceiveNext() -> TCPSequenceNumber? {
+        switch state {
+        case .listen, .synSent, .closed:
+            return nil
+        case .synReceived:
+            return remoteISN.map { $0 + 1 }
+        case .established, .finWait1, .finWait2, .closeWait, .closing, .lastAck, .timeWait:
+            return receiveNext
+        }
+    }
+
+    /// Whether `segment` is the peer retransmitting the SYN that opened this
+    /// connection, while this side is still `.synReceived`.
+    ///
+    /// Such a SYN sits at `remoteISN` — exactly one octet *behind* RCV.NXT —
+    /// and so is formally unacceptable under §3.9's test. RFC 793 handles
+    /// that by answering it with a bare ACK and relying on the SYN-ACK's own
+    /// retransmission timer to eventually get the handshake unstuck; this
+    /// stack has no such timer (its only retransmission timer covers
+    /// `retransmissionQueue`, which is empty in `.synReceived`), so the
+    /// pre-existing behavior — re-answering with the byte-for-byte identical
+    /// SYN-ACK, per `receiveWhileSynReceived` — is the only thing here that
+    /// actually recovers a lost SYN-ACK, and is deliberately preserved.
+    /// It disturbs no state: that handler answers from the *stored*
+    /// `remoteISN`, never from this segment's own fields.
+    private func isDuplicateOpeningSyn(_ segment: TCPHeader) -> Bool {
+        state == .synReceived && segment.flags.contains(.syn)
+    }
+
+    /// RFC 793 §3.9's segment-acceptability table ("first check sequence
+    /// number"), for the one case this stack can actually be in: RCV.WND is
+    /// `advertisedWindow`, a nonzero constant (see that property), so the
+    /// table's two zero-receive-window rows are unreachable and only the
+    /// `RCV.WND > 0` rows apply:
+    ///
+    /// - `SEG.LEN == 0`: `RCV.NXT <= SEG.SEQ < RCV.NXT + RCV.WND`
+    /// - `SEG.LEN > 0`: the above, **or**
+    ///   `RCV.NXT <= SEG.SEQ + SEG.LEN - 1 < RCV.NXT + RCV.WND`
+    ///
+    /// SEG.LEN counts SYN and FIN as one octet each (RFC 793 §3.3), which is
+    /// why both flags are added to `payload.count` below rather than the
+    /// payload length being used on its own.
+    ///
+    /// Every comparison goes through `TCPSequenceNumber`'s wraparound-correct
+    /// operators, never raw `UInt32`, so the window's upper edge stays
+    /// correct across the 2^32 boundary.
+    private func isAcceptable(_ segment: TCPHeader, payload: [UInt8], receiveNext expected: TCPSequenceNumber) -> Bool {
+        let windowEnd = expected + Int32(Self.advertisedWindow)
+        let start = segment.sequenceNumber
+
+        var segmentLength = payload.count
+        if segment.flags.contains(.syn) { segmentLength += 1 }
+        if segment.flags.contains(.fin) { segmentLength += 1 }
+
+        if start >= expected, start < windowEnd {
+            return true
+        }
+        guard segmentLength > 0 else { return false }
+
+        let last = start + Int32(segmentLength - 1)
+        return last >= expected && last < windowEnd
     }
 
     /// RFC 793 §3.4: on receiving a SYN while `.listen`, record the peer's
