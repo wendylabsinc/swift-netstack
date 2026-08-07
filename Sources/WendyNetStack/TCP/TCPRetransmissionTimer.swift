@@ -76,7 +76,7 @@ public struct TCPRetransmissionTimer: Sendable {
         // RFC 6298 §2.3: subsequent measurements. RTTVAR is updated from the
         // *previous* SRTT before SRTT itself is updated.
         let delta = absoluteDifference(srtt, measured)
-        let newRTTVAR = (roundTripTimeVariation ?? rttvar) * (1 - Self.beta) + delta * Self.beta
+        let newRTTVAR = rttvar * (1 - Self.beta) + delta * Self.beta
         let newSRTT = srtt * (1 - Self.alpha) + measured * Self.alpha
         roundTripTimeVariation = newRTTVAR
         smoothedRoundTripTime = newSRTT
