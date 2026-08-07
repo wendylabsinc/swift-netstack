@@ -33,4 +33,11 @@ import Testing
         let seq = TCPSequenceNumber(UInt32.max - 5)
         #expect(seq + 10 == TCPSequenceNumber(4))
     }
+
+    @Test func `adding a negative offset wraps correctly instead of trapping`() {
+        #expect(TCPSequenceNumber(5) + Int32(-3) == TCPSequenceNumber(2))
+        // Negative offset that crosses back below zero must wrap around to
+        // just under UInt32.max rather than trapping on the conversion.
+        #expect(TCPSequenceNumber(2) + Int32(-3) == TCPSequenceNumber(UInt32.max))
+    }
 }
