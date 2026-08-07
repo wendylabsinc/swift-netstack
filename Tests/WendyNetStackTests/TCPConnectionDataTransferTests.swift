@@ -44,8 +44,8 @@ import Testing
     // Not in the brief's required test list: a segment that overlaps
     // *entirely* with already-delivered data (e.g. a retransmission the peer
     // sent because our first ACK was lost in transit). Added during
-    // self-review because this exact case — sequence number strictly behind
-    // `receiveNext`, and the segment's end not extending past it either — is
+    // self-review because this exact case â sequence number strictly behind
+    // `receiveNext`, and the segment's end not extending past it either â is
     // easy to get wrong (double-delivering bytes, or corrupting the read
     // queue by re-appending them) and isn't exercised by any of the three
     // required tests above.
@@ -76,6 +76,10 @@ private func establishedConnection() async throws -> TCPConnection {
     _ = await connection.receive(syn, payload: [])
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
+    // A real peer always advertises a receive window in its final
+    // handshake ACK; this connection now records it (RFC 793 §3.9's
+    // SYN-RECEIVED rule) instead of assuming UInt16.max.
+    ack.window = 65535
     _ = await connection.receive(ack, payload: [])
     return connection
 }

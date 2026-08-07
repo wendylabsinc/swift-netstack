@@ -192,6 +192,17 @@ private func connectedPair(
     guard await client.state == .established, await server.state == .established else {
         throw LoopbackHandshakeError(step: "handshake did not leave both sides established")
     }
+    // Both sides must come out of the handshake having recorded the *peer's*
+    // advertised window, not their own generous `UInt16.max` default -- the
+    // two are only distinguishable here because every handshake segment now
+    // actually carries a window field. A zero here would mean the SYN-ACK (or
+    // the final ACK) shipped `window = 0` and the receiving side dutifully
+    // believed it.
+    guard await client.debugEffectiveReceiverWindow == 65535,
+        await server.debugEffectiveReceiverWindow == 65535
+    else {
+        throw LoopbackHandshakeError(step: "handshake did not leave both sides with the peer's advertised window")
+    }
     return (client, server)
 }
 

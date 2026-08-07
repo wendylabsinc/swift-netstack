@@ -202,7 +202,7 @@ import Testing
 
     @Test func `a single combined FIN+ACK-of-our-FIN segment while fin-wait-1 goes straight to time-wait`() async throws {
         // Not explicitly named in the brief's test list, but this is the
-        // other legitimate way FIN-WAIT-1 can be left (RFC 793 §3.5): a
+        // other legitimate way FIN-WAIT-1 can be left (RFC 793 Â§3.5): a
         // single inbound segment that both ACKs our FIN and carries the
         // peer's own FIN. Verifying it separately from the two-segment
         // "simultaneous close" test above guards against an implementation
@@ -240,7 +240,7 @@ import Testing
     }
 
     @Test func `close() defers the FIN until window-blocked data has actually been sent`() async throws {
-        // RFC 793 §3.5 defines CLOSE as "queue this until all preceding
+        // RFC 793 Â§3.5 defines CLOSE as "queue this until all preceding
         // SENDs have been segmentized, then form a FIN segment and send it".
         // Emitting the FIN while `outboundBuffer` still holds data would put
         // it at a sequence number covering bytes the peer never receives --
@@ -466,7 +466,7 @@ import Testing
         _ = await connection.receive(syn, payload: [])
         #expect(await connection.state == .synReceived)
 
-        // RFC 793 §3.9's sequence check now runs before the RST bit is
+        // RFC 793 Â§3.9's sequence check now runs before the RST bit is
         // honored, in SYN-RECEIVED as much as in any other synchronized
         // state -- so a RST whose SEG.SEQ falls outside the receive window
         // (RCV.NXT is 501 here: the peer's ISN of 500, plus one for the SYN;
@@ -517,6 +517,10 @@ private func establishedConnection(
     _ = await connection.receive(syn, payload: [])
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
+    // A real peer always advertises a receive window in its final
+    // handshake ACK; this connection now records it (RFC 793 §3.9's
+    // SYN-RECEIVED rule) instead of assuming UInt16.max.
+    ack.window = 65535
     _ = await connection.receive(ack, payload: [])
     return connection
 }

@@ -820,8 +820,15 @@ public actor TCPConnection {
         receiveNext = segment.sequenceNumber + 1
         sendUnacknowledged = localISS + 1
         sendNext = localISS + 1
+        // RFC 793 §3.9 (SYN-SENT, "if the SYN is acked"): SND.WND is set
+        // from SEG.WND, and SND.WL1/SND.WL2 from this very segment. Without
+        // this, `receiverWindow` stays at its "deliberately generous"
+        // `UInt16.max` default until the first established-state ACK, so a
+        // peer advertising a small window in its SYN-ACK gets the full
+        // initial congestion window blasted at it regardless.
+        receiverWindow = Int(segment.window)
         sendWindowUpdateSequence = segment.sequenceNumber
-        sendWindowUpdateAck = TCPSequenceNumber(0)
+        sendWindowUpdateAck = segment.acknowledgmentNumber
 
         var ack = TCPHeader(
             sourcePort: localPort,
@@ -830,6 +837,7 @@ public actor TCPConnection {
             acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
         )
         ack.flags = [.ack]
+        ack.window = Self.advertisedWindow
         ack.options.timestamp = timestampOptionIfNegotiated()
         return [ack]
     }
@@ -876,12 +884,18 @@ public actor TCPConnection {
         // `synAckResponse(to:)`) occupied sequence number `localISS` itself.
         sendUnacknowledged = localISS + 1
         sendNext = localISS + 1
-        // Baseline SND.WL1/SND.WL2 at the peer's ISN so the first
-        // established-state window update (whose SEG.SEQ will be >= ISN + 1)
-        // is always accepted as fresh by `receiveWhileEstablished`'s RFC 793
-        // §3.9 freshness check.
-        sendWindowUpdateSequence = remoteISN ?? segment.sequenceNumber
-        sendWindowUpdateAck = TCPSequenceNumber(0)
+        // RFC 793 §3.9 (SYN-RECEIVED, "if SND.UNA =< SEG.ACK =< SND.NXT ...
+        // enter ESTABLISHED"): SND.WND comes from this final ACK's SEG.WND,
+        // and SND.WL1/SND.WL2 from the same segment — the symmetric
+        // counterpart of what `receiveWhileSynSent` does with the SYN-ACK.
+        // Seeding SND.WL1/SND.WL2 from this segment rather than from the
+        // peer's ISN is what makes a *later* update carrying the identical
+        // SEG.SEQ (the common case: a peer that has sent no data yet)
+        // resolve through §3.9's `SND.WL2 <= SEG.ACK` tie-break rather than
+        // being accepted unconditionally.
+        receiverWindow = Int(segment.window)
+        sendWindowUpdateSequence = segment.sequenceNumber
+        sendWindowUpdateAck = segment.acknowledgmentNumber
         return []
     }
 
@@ -1693,6 +1707,11 @@ public actor TCPConnection {
             acknowledgmentNumber: (remoteISN ?? segment.sequenceNumber) + 1
         )
         response.flags = [.syn, .ack]
+        // A real client sets its own SND.WND from this SYN-ACK, so leaving
+        // the field at `TCPHeader`'s default `0` tells it we can't receive
+        // anything at all — blocking it from sending until it burns a
+        // zero-window-probe timeout waiting for a later ACK from us.
+        response.window = Self.advertisedWindow
         // RFC 7323 §1.3/§3.2: both options are only ever attached here when
         // this SYN-ACK's own negotiation outcome — decided already, in
         // `receiveWhileListening`, from the peer's original SYN — actually
@@ -1752,6 +1771,7 @@ public actor TCPConnection {
             acknowledgmentNumber: TCPSequenceNumber(0)
         )
         syn.flags = [.syn]
+        syn.window = Self.advertisedWindow
         if localWindowScaleShift != nil {
             syn.options.windowScale = localWindowScaleShift
         }

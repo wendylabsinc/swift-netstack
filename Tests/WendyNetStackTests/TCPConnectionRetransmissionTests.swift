@@ -8,7 +8,7 @@ import Testing
         #expect(written.count == 1)
         #expect(written[0].header.sequenceNumber == TCPSequenceNumber(1001))
 
-        // RFC 6298 §2.1: before any RTT measurement, RTO is 1 second.
+        // RFC 6298 Â§2.1: before any RTT measurement, RTO is 1 second.
         let tooSoon = await connection.advanceTime(by: .milliseconds(500))
         #expect(tooSoon.isEmpty)
 
@@ -33,7 +33,7 @@ import Testing
         _ = await connection.receive(dupAck, payload: [])  // the 3rd duplicate ACK
 
         // No time has advanced at all -- this must be the fast-retransmit
-        // path (RFC 5681 §3.2), not the RTO path.
+        // path (RFC 5681 Â§3.2), not the RTO path.
         let retransmitted = await connection.drainPendingOutbound()
         #expect(retransmitted.count == 1)
         #expect(retransmitted[0].header.sequenceNumber == TCPSequenceNumber(1001))
@@ -103,7 +103,7 @@ import Testing
     }
 
     @Test func `drops an ack acknowledging bytes never sent instead of corrupting send state`() async throws {
-        // RFC 793 §3.9: "If the ACK acks something not yet sent (SEG.ACK >
+        // RFC 793 Â§3.9: "If the ACK acks something not yet sent (SEG.ACK >
         // SND.NXT) then send an ACK, drop the segment, and return." Added
         // during self-review -- not in the brief's required test list, but
         // this exact boundary (an ack number beyond SND.NXT) is easy to get
@@ -135,7 +135,7 @@ import Testing
         let retransmitted = await connection.advanceTime(by: .seconds(2))
         #expect(retransmitted.count == 1)
         let backedOffRTO = await connection.debugCurrentRTO
-        #expect(backedOffRTO > .seconds(1))  // RFC 6298 §5.5: doubled from the 1s initial RTO
+        #expect(backedOffRTO > .seconds(1))  // RFC 6298 Â§5.5: doubled from the 1s initial RTO
 
         // Immediately (no further time elapsed) ACK the retransmitted
         // segment. If Karn's algorithm were violated, this near-zero
@@ -158,7 +158,7 @@ import Testing
 
         // A fresh window update: SEG.SEQ=700 is greater than the connection's
         // baseline SND.WL1 (the peer's ISN, 500 -- see `establishedConnection`),
-        // so RFC 793 §3.9's freshness rule accepts it.
+        // so RFC 793 Â§3.9's freshness rule accepts it.
         var freshUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(700), acknowledgmentNumber: .init(1001))
         freshUpdate.flags = [.ack]
         freshUpdate.window = 300
@@ -166,7 +166,7 @@ import Testing
 
         // A reordered/delayed segment now arrives carrying an OLDER sequence
         // number (600 < 700) and a much smaller window (10). Per RFC 793
-        // §3.9's window-update rule, SND.WL1 (700, set above) is fresher than
+        // Â§3.9's window-update rule, SND.WL1 (700, set above) is fresher than
         // this segment's SEG.SEQ (600), so this must NOT update
         // receiverWindow.
         var reordered = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(600), acknowledgmentNumber: .init(1001))
@@ -270,6 +270,10 @@ private func establishedConnection(senderMaximumSegmentSize: Int = 536) async th
     _ = await connection.receive(syn, payload: [])
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
+    // A real peer always advertises a receive window in its final
+    // handshake ACK; this connection now records it (RFC 793 §3.9's
+    // SYN-RECEIVED rule) instead of assuming UInt16.max.
+    ack.window = 65535
     _ = await connection.receive(ack, payload: [])
     return connection
 }
