@@ -81,6 +81,59 @@ import Testing
         #expect(outside[0].acknowledgmentNumber == TCPSequenceNumber(501))
     }
 
+    @Test func `with window scaling negotiated the acceptable window is the scaled one this side actually advertised`() async throws {
+        // RFC 7323 §2.2/§2.3: once both sides carry the Window Scale option,
+        // the peer interprets every window this side advertises as
+        // `advertisedWindow << localWindowScaleShift`. The acceptability test
+        // has to agree with that advertisement, or it rejects — and forces the
+        // peer to retransmit — exactly the data this side told the peer it was
+        // free to send.
+        let connection = try await establishedConnection(localWindowScaleShift: 7, peerWindowScaleShift: 7)
+
+        // RCV.NXT is 501. The *unscaled* edge is 501 + 65535 = 66036; the
+        // scaled one is 501 + (65535 << 7) = 8_388_981. This segment sits
+        // squarely between the two, so it is unacceptable under the unscaled
+        // reading and acceptable under the scaled one.
+        var beyondUnscaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(100_501), acknowledgmentNumber: .init(1001))
+        beyondUnscaledEdge.flags = [.ack]
+        let response = await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+
+        // Accepted means "buffered out of order and SACKed", not "dropped with
+        // a bare ACK": the SACK block is the observable proof the payload was
+        // actually retained rather than discarded at the acceptability gate.
+        #expect(response.count == 1)
+        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))  // still the cumulative position
+        #expect(response[0].options.selectiveAcks.count == 1)
+        #expect(response[0].options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
+        #expect(response[0].options.selectiveAcks.first?.1 == TCPSequenceNumber(100_503))
+
+        // The scaled window is not unbounded either: past `RCV.NXT + (65535 << 7)`
+        // a segment is still unacceptable, and is answered with a bare,
+        // SACK-preserving ACK rather than being buffered.
+        var beyondScaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501 + 8_388_480), acknowledgmentNumber: .init(1001))
+        beyondScaledEdge.flags = [.ack]
+        let rejected = await connection.receive(beyondScaledEdge, payload: [0xCC])
+        #expect(rejected.count == 1)
+        #expect(rejected[0].options.selectiveAcks.count == 1)  // unchanged: only the first segment is held
+        #expect(rejected[0].options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
+    }
+
+    @Test func `without window scaling negotiated the acceptable window stays unscaled`() async throws {
+        // The other half of the pair: offering a shift that never gets
+        // negotiated (the peer's SYN carries no Window Scale option) must not
+        // widen this side's acceptable window, since the SYN-ACK correspondingly
+        // withholds the option and the peer reads our window unscaled.
+        let connection = try await establishedConnection(localWindowScaleShift: 7, peerWindowScaleShift: nil)
+
+        var beyondUnscaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(100_501), acknowledgmentNumber: .init(1001))
+        beyondUnscaledEdge.flags = [.ack]
+        let response = await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+
+        #expect(response.count == 1)
+        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(response[0].options.selectiveAcks.isEmpty)  // dropped, not buffered
+    }
+
     @Test func `an inbound RST outside the receive window is ignored rather than destroying the connection`() async throws {
         // RFC 793 §3.9 requires the sequence check to run *before* the RST
         // bit is honored (and, uniquely for RST, an unacceptable segment is
@@ -111,10 +164,19 @@ import Testing
 /// Drives a `TCPConnection` through a full handshake for tests that need an
 /// established connection as their starting point. Mirrors the private
 /// helper of the same name/shape in this target's other test files.
-private func establishedConnection(senderMaximumSegmentSize: Int = 536) async throws -> TCPConnection {
-    let connection = TCPConnection(localISS: .init(1000), senderMaximumSegmentSize: senderMaximumSegmentSize)
+private func establishedConnection(
+    senderMaximumSegmentSize: Int = 536,
+    localWindowScaleShift: UInt8? = nil,
+    peerWindowScaleShift: UInt8? = nil
+) async throws -> TCPConnection {
+    let connection = TCPConnection(
+        localISS: .init(1000),
+        senderMaximumSegmentSize: senderMaximumSegmentSize,
+        localWindowScaleShift: localWindowScaleShift
+    )
     var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
     syn.flags = [.syn]
+    syn.options.windowScale = peerWindowScaleShift
     _ = await connection.receive(syn, payload: [])
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]

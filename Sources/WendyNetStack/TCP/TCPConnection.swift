@@ -718,11 +718,47 @@ public actor TCPConnection {
         state == .synReceived && segment.flags.contains(.syn)
     }
 
+    /// RCV.WND for the acceptability test below, expressed in the same units
+    /// the *peer* uses when deciding what it may send.
+    ///
+    /// `advertisedWindow` is the raw 16-bit value this side writes into the
+    /// wire field. When window scaling is negotiated, `synAckResponse` also
+    /// ships `options.windowScale = localWindowScaleShift` — which instructs
+    /// the peer to interpret every window this side advertises as
+    /// `advertisedWindow << localWindowScaleShift`. The acceptability test has
+    /// to apply that identical reinterpretation, or it rejects (and forces the
+    /// peer to retransmit, over and over, as the window creeps forward 64 KB
+    /// at a time) exactly the data this side already told the peer it was free
+    /// to send.
+    ///
+    /// The gate is `negotiatedWindowScale != nil` rather than
+    /// `localWindowScaleShift != nil` because that is precisely the condition
+    /// under which `synAckResponse` attaches the option at all (RFC 7323 §1.3:
+    /// scaling takes effect only when *both* the SYN and the SYN-ACK carried
+    /// it) — so this check and the advertisement can never disagree. The shift
+    /// applied is this side's own `localWindowScaleShift`, not the peer's
+    /// `negotiatedWindowScale`: those are two different numbers governing the
+    /// two directions, exactly as `localWindowScaleShift`'s doc comment
+    /// describes. This is the receive-side mirror of `effectiveReceiverWindow`,
+    /// which does the same reinterpretation for the send direction.
+    private var effectiveAdvertisedWindow: Int32 {
+        guard negotiatedWindowScale != nil, let localWindowScaleShift else {
+            return Int32(Self.advertisedWindow)
+        }
+        // RFC 7323 §2.3 caps the shift at 14 ("the maximum scale exponent is
+        // limited to 14"), and requires a receiver of a larger value to use 14
+        // instead — so a compliant peer clamps identically, and this matches
+        // the `min($0, 14)` clamp `receiveWhileListening` already applies to
+        // the peer's offer. It also keeps the arithmetic in range:
+        // 65535 << 14 = 1_073_725_440, comfortably inside `Int32`.
+        return Int32(Self.advertisedWindow) << Int32(min(localWindowScaleShift, 14))
+    }
+
     /// RFC 793 §3.9's segment-acceptability table ("first check sequence
     /// number"), for the one case this stack can actually be in: RCV.WND is
-    /// `advertisedWindow`, a nonzero constant (see that property), so the
-    /// table's two zero-receive-window rows are unreachable and only the
-    /// `RCV.WND > 0` rows apply:
+    /// `effectiveAdvertisedWindow`, a nonzero constant for the life of the
+    /// connection (see that property), so the table's two zero-receive-window
+    /// rows are unreachable and only the `RCV.WND > 0` rows apply:
     ///
     /// - `SEG.LEN == 0`: `RCV.NXT <= SEG.SEQ < RCV.NXT + RCV.WND`
     /// - `SEG.LEN > 0`: the above, **or**
@@ -736,7 +772,7 @@ public actor TCPConnection {
     /// operators, never raw `UInt32`, so the window's upper edge stays
     /// correct across the 2^32 boundary.
     private func isAcceptable(_ segment: TCPHeader, payload: [UInt8], receiveNext expected: TCPSequenceNumber) -> Bool {
-        let windowEnd = expected + Int32(Self.advertisedWindow)
+        let windowEnd = expected + effectiveAdvertisedWindow
         let start = segment.sequenceNumber
 
         var segmentLength = payload.count
