@@ -497,6 +497,47 @@ import Testing
         #expect(response2[0].acknowledgmentNumber == TCPSequenceNumber(2001))
     }
 
+    @Test func `an out-of-window RST riding along with a SYN flag while syn-received is still rejected`() async throws {
+        // The duplicate-opening-SYN carve-out exists so a retransmitted SYN
+        // (which sits at `remoteISN`, one octet *behind* RCV.NXT, and is
+        // therefore formally unacceptable) can still be re-answered with the
+        // identical SYN-ACK. It keyed off nothing but the SYN flag, so a
+        // segment carrying `[.syn, .rst]` inherited the same free pass and
+        // tore down an in-progress handshake from anywhere in sequence space
+        // -- reopening, for one segment shape, exactly the blind-reset hole
+        // the acceptability check was added to close.
+        let connection = TCPConnection(localISS: .init(1000))
+
+        var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
+        syn.flags = [.syn]
+        _ = await connection.receive(syn, payload: [])
+        #expect(await connection.state == .synReceived)
+
+        var disguisedReset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500_000), acknowledgmentNumber: .init(0))
+        disguisedReset.flags = [.syn, .rst]
+        let response = await connection.receive(disguisedReset, payload: [])
+        #expect(response.isEmpty)  // unacceptable RST: dropped silently, no ACK
+        #expect(await connection.state == .synReceived)  // handshake survives
+
+        // The carve-out itself is untouched: a genuine retransmitted SYN,
+        // still one octet behind RCV.NXT and still carrying no RST bit, is
+        // re-answered with the byte-for-byte identical SYN-ACK.
+        var retransmittedSyn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
+        retransmittedSyn.flags = [.syn]
+        let synAck = await connection.receive(retransmittedSyn, payload: [])
+        #expect(synAck.count == 1)
+        #expect(synAck[0].flags == [.syn, .ack])
+        #expect(synAck[0].acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(await connection.state == .synReceived)
+
+        // And an in-window `[.syn, .rst]` is still honored -- the fix
+        // sequence-validates such a segment rather than ignoring it.
+        var inWindowReset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(999), acknowledgmentNumber: .init(0))
+        inWindowReset.flags = [.syn, .rst]
+        _ = await connection.receive(inWindowReset, payload: [])
+        #expect(await connection.state == .listen)
+    }
+
     @Test func `returning to listen leaves no state carried over from the aborted peer's attempt`() async {
         // `returnToListen()` cleared sequence numbers, ports and buffers but
         // left `congestionController`, `retransmissionTimer`,

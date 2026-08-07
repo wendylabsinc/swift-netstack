@@ -714,8 +714,19 @@ public actor TCPConnection {
     /// actually recovers a lost SYN-ACK, and is deliberately preserved.
     /// It disturbs no state: that handler answers from the *stored*
     /// `remoteISN`, never from this segment's own fields.
+    ///
+    /// The `.rst` exclusion is what keeps this narrow carve-out from becoming
+    /// a general hole in §3.9's check. Nothing about the justification above
+    /// contemplates the RST bit riding along: a segment flagged `[.syn, .rst]`
+    /// is not a retransmitted opening SYN, it is a reset, and letting it skip
+    /// the acceptability test would let a blind, sequence-invalid RST tear
+    /// down an in-progress handshake — the very thing running the
+    /// acceptability test ahead of the RST branch exists to prevent. Excluded
+    /// here rather than inside `receive(_:payload:)`'s condition so the two
+    /// things this predicate must be true of (it is a duplicate SYN; it is not
+    /// a reset) stay in one place with their shared rationale.
     private func isDuplicateOpeningSyn(_ segment: TCPHeader) -> Bool {
-        state == .synReceived && segment.flags.contains(.syn)
+        state == .synReceived && segment.flags.contains(.syn) && !segment.flags.contains(.rst)
     }
 
     /// RCV.WND for the acceptability test below, expressed in the same units
