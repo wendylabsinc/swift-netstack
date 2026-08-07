@@ -44,8 +44,8 @@ import Testing
     // Not in the brief's required test list: a segment that overlaps
     // *entirely* with already-delivered data (e.g. a retransmission the peer
     // sent because our first ACK was lost in transit). Added during
-    // self-review because this exact case â sequence number strictly behind
-    // `receiveNext`, and the segment's end not extending past it either â is
+    // self-review because this exact case — sequence number strictly behind
+    // `receiveNext`, and the segment's end not extending past it either — is
     // easy to get wrong (double-delivering bytes, or corrupting the read
     // queue by re-appending them) and isn't exercised by any of the three
     // required tests above.
