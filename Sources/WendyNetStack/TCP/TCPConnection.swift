@@ -1,11 +1,24 @@
 /// A single TCP connection's state machine (RFC 793 §3.2 / §3.5).
 ///
-/// This type is the pure state-machine core of the stack: `receive(_:payload:)`
-/// is a pure function of the connection's current state plus the inbound
-/// segment, returning the outbound response segment(s) to send — it performs
-/// no I/O itself. Wiring those responses to actual packet transmission (and
+/// This type is the state-machine core of the stack: `receive(_:payload:)`
+/// drives the connection's state forward from an inbound segment and yields
+/// whatever should go out onto the wire to `outboundPackets` — it performs no
+/// I/O itself. Wiring that stream to actual packet transmission (and
 /// dispatching inbound segments from a socket/interface to the right
-/// connection) is `IPStack`'s job (Task 9), not this type's.
+/// connection) is `IPStack`'s job, not this type's.
+///
+/// Every outbound effect this connection has — the SYN-ACK answering an
+/// inbound SYN, the ACKs answering data, the RSTs rejecting a bad handshake,
+/// `write(_:)`'s data segments, retransmissions, and this side's FIN — leaves
+/// through the single `outboundPackets` stream, in the exact order the state
+/// machine produced it. None of them is a return value: an outbound segment
+/// is a *side effect* of driving the state machine, not the result of asking
+/// it a question, and modeling it that way (closer to `NIOAsyncChannel`'s
+/// outbound half) means a caller can never accidentally drop one by ignoring
+/// a return value or forgetting a second "drain" call — which is exactly the
+/// bug the final whole-branch review found in `IPStack` (I9), where
+/// `drainPendingOutbound()` was never wired in and every byte of application
+/// data was stranded inside the connection forever.
 ///
 /// Task 7 implemented the passive-open 3-way handshake: `.listen` →
 /// `.synReceived` → `.established`. Task 8 added in-`.established` data
@@ -245,16 +258,47 @@ public actor TCPConnection {
     /// again with no new data just to notice the window reopened.
     private var outboundBuffer: [UInt8] = []
 
-    /// Outbound data segments (retransmissions, or newly-flushed buffered
-    /// data) generated as a *side effect* of processing an inbound
-    /// acknowledgment inside `receive(_:payload:)`. Kept separate from
-    /// `receive(_:payload:)`'s own `[TCPHeader]` return value — which must
-    /// keep meaning exactly what it meant before this task (ACK/SYN-ACK/RST
-    /// control segments, payload-free by construction) for Task 7/8's tests
-    /// to keep passing unchanged — since these segments carry real payload
-    /// bytes that a bare `TCPHeader` has no field for. The caller drains
-    /// them with `drainPendingOutbound()`.
-    private var pendingOutboundSegments: [TCPOutboundSegment] = []
+    /// Every segment this connection wants to put on the wire, in the order
+    /// the state machine produced it — control segments (SYN-ACK/ACK/RST) and
+    /// data segments (`write(_:)`'s output, retransmissions, this side's FIN)
+    /// alike, each paired with its payload (empty for the control ones).
+    ///
+    /// Unbounded-buffered (`makeStream()`'s default), and deliberately never
+    /// finished: a connection that reaches `.closed` can still be returned to
+    /// `.listen` by `returnToListen()` and serve a completely new peer, so
+    /// there is no point at which "no more segments will ever be produced" is
+    /// actually true for the life of the object.
+    ///
+    /// Because yielding is synchronous and this type is an actor, every
+    /// segment an actor method produces has already been yielded by the time
+    /// the `await` on that method returns to the caller — so a consumer that
+    /// knows how many segments an action should produce can read exactly that
+    /// many back without ever racing the producer.
+    /// `nonisolated` because it is an immutable, `Sendable` handle: reading
+    /// the property hands out the stream itself, which needs no actor hop,
+    /// while every element that travels through it is still produced under
+    /// this actor's isolation.
+    public nonisolated let outboundPackets: AsyncStream<TCPOutboundSegment>
+
+    /// The write end of `outboundPackets`. Private: nothing outside this type
+    /// may inject a segment into a connection's outbound stream.
+    private let outboundContinuation: AsyncStream<TCPOutboundSegment>.Continuation
+
+    /// How many segments have been yielded to `outboundPackets` over this
+    /// connection's whole lifetime — monotonic, never reset (not even by
+    /// `returnToListen()`, which otherwise restores a connection to its
+    /// as-constructed state; the stream itself survives that transition, so
+    /// its running total has to as well).
+    ///
+    /// Exists purely so in-module consumers that must drain synchronously
+    /// with the state machine — `IPStack`, whose `receive(_:)`/`sendTCP(_:on:)`/
+    /// `closeTCP(on:)`/`advanceTime(by:on:)` all still return the concrete
+    /// `[[UInt8]]` an action produced — can take exactly the number of
+    /// segments that action emitted, rather than blocking on an
+    /// `AsyncStream` that has no way to report "nothing more is buffered
+    /// right now". Deliberately not `public`: it is a transitional seam for
+    /// `IPStack`'s own restructuring (Task 15), not part of this type's API.
+    private(set) var outboundSegmentsEmitted = 0
 
     /// Whether `close()` has been called but this side's FIN hasn't been
     /// emitted yet, because `outboundBuffer` still held bytes the send
@@ -353,22 +397,41 @@ public actor TCPConnection {
         self.localWindowScaleShift = localWindowScaleShift
         self.offersTimestamps = offersTimestamps
         self.timeWaitDuration = timeWaitDuration
+        let (stream, continuation) = AsyncStream<TCPOutboundSegment>.makeStream()
+        self.outboundPackets = stream
+        self.outboundContinuation = continuation
+    }
+
+    /// Puts a payload-free control segment (SYN-ACK/ACK/RST/FIN) on
+    /// `outboundPackets`.
+    private func emit(_ header: TCPHeader) {
+        emit(TCPOutboundSegment(header: header, payload: []))
+    }
+
+    /// Puts `segment` on `outboundPackets`.
+    ///
+    /// Synchronous and non-suspending by construction (`Continuation.yield`
+    /// never suspends, and the stream is unbounded), which is what lets every
+    /// call site below sit exactly where the pre-stream code's corresponding
+    /// `return`/`pendingOutboundSegments.append` sat: there is no suspension
+    /// point here for another task to re-enter this actor through, so a
+    /// segment can never be observed "mid-transition" between two state
+    /// mutations that used to straddle it.
+    private func emit(_ segment: TCPOutboundSegment) {
+        outboundSegmentsEmitted += 1
+        outboundContinuation.yield(segment)
     }
 
     /// Processes one inbound segment against the connection's current state,
-    /// returning the outbound response segment(s) (if any) to send.
+    /// yielding whatever should go out in response — control segments
+    /// (ACK/SYN-ACK/RST) and any data segments the same inbound segment
+    /// happened to release (a retransmission, or previously-buffered
+    /// `write()` data now fitting under a newly-opened window) — to
+    /// `outboundPackets`, in production order.
     ///
-    /// Pure function of `state` + `segment` — performs no I/O; the caller is
-    /// responsible for actually transmitting whatever segments are returned.
-    ///
-    /// This return value only ever carries payload-free control segments
-    /// (ACK/SYN-ACK/RST), exactly as before this task. Processing an inbound
-    /// segment can *also* trigger sending real outbound data (a
-    /// retransmission, or previously-buffered `write()` data now fitting
-    /// under a newly-opened window) — those are queued for
-    /// `drainPendingOutbound()` instead, since they carry payload bytes this
-    /// method's `[TCPHeader]` result has no field for.
-    public func receive(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+    /// Performs no I/O; the caller is responsible for actually transmitting
+    /// what comes out of the stream.
+    public func receive(_ segment: TCPHeader, payload: [UInt8]) {
         // RFC 793 §3.9's *first* processing step for every synchronized
         // state ("first check sequence number"), and therefore the first
         // thing this method does — ahead of the RST branch, ahead of the
@@ -402,9 +465,10 @@ public actor TCPConnection {
             // §3.9 text (and, far more explicitly, RFC 5961) is guarding
             // against.
             if segment.flags.contains(.rst) {
-                return []
+                return
             }
-            return [ackResponse(acknowledging: expected, to: segment)]
+            emit(ackResponse(acknowledging: expected, to: segment))
+            return
         }
 
         // RFC 793 §3.5: a RST's effect depends on which state it arrives in.
@@ -449,7 +513,7 @@ public actor TCPConnection {
                 // moves it straight to CLOSED, discarding buffered state.
                 resetConnection()
             }
-            return []
+            return
         }
 
         // RFC 7323 §3: unconditional last-write-wins — see this property's
@@ -462,27 +526,27 @@ public actor TCPConnection {
 
         switch state {
         case .listen:
-            return receiveWhileListening(segment)
+            receiveWhileListening(segment)
         case .synSent:
-            return receiveWhileSynSent(segment)
+            receiveWhileSynSent(segment)
         case .synReceived:
-            return receiveWhileSynReceived(segment)
+            receiveWhileSynReceived(segment)
         case .established:
-            return receiveWhileEstablished(segment, payload: payload)
+            receiveWhileEstablished(segment, payload: payload)
         case .finWait1:
-            return receiveWhileFinWait1(segment, payload: payload)
+            receiveWhileFinWait1(segment, payload: payload)
         case .finWait2:
-            return receiveWhileFinWait2(segment, payload: payload)
+            receiveWhileFinWait2(segment, payload: payload)
         case .closeWait:
-            return receiveWhileCloseWait(segment, payload: payload)
+            receiveWhileCloseWait(segment, payload: payload)
         case .closing:
-            return receiveWhileClosing(segment, payload: payload)
+            receiveWhileClosing(segment, payload: payload)
         case .lastAck:
-            return receiveWhileLastAck(segment, payload: payload)
+            receiveWhileLastAck(segment, payload: payload)
         case .timeWait:
-            return receiveWhileTimeWait(segment)
+            receiveWhileTimeWait(segment)
         case .closed:
-            return []
+            break
         }
     }
 
@@ -490,29 +554,30 @@ public actor TCPConnection {
     /// (from `.closeWait`) half of RFC 793 §3.5's close sequence: flushes
     /// whatever `write()` accepted but the send window hadn't admitted yet,
     /// then sends this side's FIN and moves to the corresponding next state.
-    /// Any other state (including `.closed`) returns `[]` without sending
-    /// anything — there's no second FIN to send.
+    /// Any other state (including `.closed`) emits nothing — there's no
+    /// second FIN to send.
     ///
     /// RFC 793 §3.5 defines CLOSE as "queue this until all preceding SENDs
     /// have been segmentized, then form a FIN segment and send it". If the
-    /// send window can't admit everything still buffered, this returns `[]`
-    /// (or just the newly-flushed data, via `drainPendingOutbound()`) and
-    /// records that a close is pending; the FIN is emitted — also via
-    /// `drainPendingOutbound()` — the moment a later inbound ACK opens
-    /// enough window for the buffer to drain. Either way, no byte `write()`
-    /// accepted is ever dropped, and the FIN never claims a sequence number
-    /// covering data the peer won't receive.
+    /// send window can't admit everything still buffered, this emits only the
+    /// data the flush could get out (possibly nothing at all) and records
+    /// that a close is pending; the FIN follows on `outboundPackets` the
+    /// moment a later inbound ACK opens enough window for the buffer to
+    /// drain. Either way, no byte `write()` accepted is ever dropped, and the
+    /// FIN never claims a sequence number covering data the peer won't
+    /// receive.
     ///
-    /// Data segments freed up by that flush carry payload, which this
-    /// method's `[TCPHeader]` result has no field for, so they go to
-    /// `pendingOutboundSegments` — the same channel
-    /// `processInboundAcknowledgment` already uses.
-    public func close() -> [TCPHeader] {
-        guard state == .established || state == .closeWait else { return [] }
+    /// Because both the flushed data and the FIN now leave through the same
+    /// stream, the FIN is guaranteed to be observed *after* the data it
+    /// sequence-follows. That used not to hold for `IPStack`, which
+    /// serialized `close()`'s `[TCPHeader]` return value ahead of
+    /// `drainPendingOutbound()`'s data and so put the FIN on the wire first.
+    public func close() {
+        guard state == .established || state == .closeWait else { return }
         closeRequested = true
-        pendingOutboundSegments += flushOutboundBuffer()
-        guard let fin = emitFinIfFullyFlushed() else { return [] }
-        return [fin]
+        flushOutboundBuffer()
+        guard let fin = emitFinIfFullyFlushed() else { return }
+        emit(fin)
     }
 
     /// Emits this side's FIN and makes the corresponding state transition —
@@ -573,7 +638,7 @@ public actor TCPConnection {
     /// `senderMaximumSegmentSize` bytes per segment. Whatever doesn't fit is
     /// held in `outboundBuffer` and sent later — see `flushOutboundBuffer()`.
     ///
-    /// Returns `[]` without queuing anything if the connection isn't
+    /// Queues and emits nothing if the connection isn't
     /// `.established`: this stack has no notion of a "queue data before the
     /// connection exists" API, and — even now that Task 10 has implemented
     /// `.closeWait` (a state that, per RFC 793 §3.5, could legitimately
@@ -585,16 +650,16 @@ public actor TCPConnection {
     /// against. Left for whichever later task actually needs and can test
     /// it.
     ///
-    /// Also returns `[]` once `close()` has been called: the application has
+    /// Also drops the data once `close()` has been called: the application has
     /// declared it has nothing further to send, and RFC 793 §3.5's CLOSE
     /// fixes this side's FIN at the sequence number after everything already
     /// queued — accepting more data afterwards would either strand it behind
     /// a FIN that has already been sent, or (worse) move the FIN's sequence
     /// number after the peer has already seen it.
-    public func write(_ data: [UInt8]) async -> [TCPOutboundSegment] {
-        guard state == .established, !closeRequested else { return [] }
+    public func write(_ data: [UInt8]) async {
+        guard state == .established, !closeRequested else { return }
         outboundBuffer.append(contentsOf: data)
-        return flushOutboundBuffer()
+        flushOutboundBuffer()
     }
 
     /// Test-driving hook for the retransmission timer: advances this
@@ -624,7 +689,7 @@ public actor TCPConnection {
     /// loss further back in the window without waiting on that chain is
     /// exactly what the duplicate-ACK / SACK-aware fast-retransmit path
     /// (`processDuplicateAcknowledgment`) is for.
-    public func advanceTime(by duration: Duration) -> [TCPOutboundSegment] {
+    public func advanceTime(by duration: Duration) {
         // RFC 793 §3.5's 2·MSL TIME-WAIT timer, ticked down independently of
         // (and before) the retransmission-queue check below — the two are
         // unrelated clocks that happen to share this same test-driving hook.
@@ -644,16 +709,16 @@ public actor TCPConnection {
         // this guard is belt-and-braces — but it is what makes "advanceTime
         // after CLOSED emits nothing" true by construction rather than by
         // every clearing site having remembered.
-        guard state != .closed else { return [] }
+        guard state != .closed else { return }
 
-        guard !retransmissionQueue.isEmpty else { return [] }
+        guard !retransmissionQueue.isEmpty else { return }
 
         for index in retransmissionQueue.indices {
             retransmissionQueue[index].timeSinceSend += duration
         }
 
         guard retransmissionQueue[0].timeSinceSend >= retransmissionTimer.currentRTO else {
-            return []
+            return
         }
 
         retransmissionTimer.backoff()
@@ -661,19 +726,7 @@ public actor TCPConnection {
             senderMaximumSegmentSize: senderMaximumSegmentSize,
             flightSize: currentFlightSize()
         )
-        return [retransmitEntry(at: 0)]
-    }
-
-    /// Returns, and clears, whatever outbound data segments were generated
-    /// as a side effect of processing an inbound acknowledgment during a
-    /// `receive(_:payload:)` call (a retransmission, or previously-buffered
-    /// `write()` data that a newly-freed window finally made room for). See
-    /// `pendingOutboundSegments`'s doc comment for why these aren't folded
-    /// into `receive(_:payload:)`'s own return value.
-    public func drainPendingOutbound() -> [TCPOutboundSegment] {
-        let pending = pendingOutboundSegments
-        pendingOutboundSegments = []
-        return pending
+        emit(retransmitEntry(at: 0))
     }
 
     /// The RCV.NXT to run RFC 793 §3.9's acceptability test against, or `nil`
@@ -801,9 +854,9 @@ public actor TCPConnection {
 
     /// RFC 793 §3.4: on receiving a SYN while `.listen`, record the peer's
     /// ISN and respond with our own SYN, ACK-ing theirs.
-    private func receiveWhileListening(_ segment: TCPHeader) -> [TCPHeader] {
+    private func receiveWhileListening(_ segment: TCPHeader) {
         guard segment.flags.contains(.syn) else {
-            return []
+            return
         }
 
         remoteISN = segment.sequenceNumber
@@ -823,7 +876,7 @@ public actor TCPConnection {
         timestampsNegotiated = offersTimestamps && segment.options.timestamp != nil
 
         state = .synReceived
-        return [synAckResponse(to: segment)]
+        emit(synAckResponse(to: segment))
     }
 
     /// RFC 793 §3.4, SYN-SENT: this side's own SYN was already sent (via the
@@ -850,9 +903,9 @@ public actor TCPConnection {
     /// file were warned against. Any segment that isn't a
     /// correctly-acknowledging SYN-ACK is simply ignored (no response, no
     /// state change).
-    private func receiveWhileSynSent(_ segment: TCPHeader) -> [TCPHeader] {
-        guard segment.flags.contains(.syn), segment.flags.contains(.ack) else { return [] }
-        guard segment.acknowledgmentNumber == localISS + 1 else { return [] }
+    private func receiveWhileSynSent(_ segment: TCPHeader) {
+        guard segment.flags.contains(.syn), segment.flags.contains(.ack) else { return }
+        guard segment.acknowledgmentNumber == localISS + 1 else { return }
 
         remoteISN = segment.sequenceNumber
 
@@ -886,7 +939,7 @@ public actor TCPConnection {
         ack.flags = [.ack]
         ack.window = Self.advertisedWindow
         ack.options.timestamp = timestampOptionIfNegotiated()
-        return [ack]
+        emit(ack)
     }
 
     /// RFC 793 §3.4/§3.5 while `.synReceived`:
@@ -898,13 +951,14 @@ public actor TCPConnection {
     ///   SYN, which itself occupies sequence number `localISS`); any other
     ///   ACK value is invalid for this state and gets a reset per §3.4's
     ///   "reset generation" rule: `<SEQ=SEG.ACK><CTL=RST>`.
-    private func receiveWhileSynReceived(_ segment: TCPHeader) -> [TCPHeader] {
+    private func receiveWhileSynReceived(_ segment: TCPHeader) {
         if segment.flags.contains(.syn) {
-            return [synAckResponse(to: segment)]
+            emit(synAckResponse(to: segment))
+            return
         }
 
         guard segment.flags.contains(.ack) else {
-            return []
+            return
         }
 
         let expectedAcknowledgment = localISS + 1
@@ -916,7 +970,8 @@ public actor TCPConnection {
                 acknowledgmentNumber: TCPSequenceNumber(0)
             )
             reset.flags = [.rst]
-            return [reset]
+            emit(reset)
+            return
         }
 
         state = .established
@@ -943,7 +998,6 @@ public actor TCPConnection {
         receiverWindow = Int(segment.window)
         sendWindowUpdateSequence = segment.sequenceNumber
         sendWindowUpdateAck = segment.acknowledgmentNumber
-        return []
     }
 
     /// RFC 793 §3.9 (`SEGMENT ARRIVES`, `ESTABLISHED` state) data-transfer
@@ -955,12 +1009,15 @@ public actor TCPConnection {
     /// from `retransmissionQueue`, feeding the congestion controller and
     /// retransmission timer, and handling duplicate ACKs / SACK-based
     /// retransmission.
-    private func receiveWhileEstablished(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        var responses: [TCPHeader] = []
-
+    private func receiveWhileEstablished(_ segment: TCPHeader, payload: [UInt8]) {
         let (dataOrFinAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
         if let dataOrFinAck {
-            responses.append(dataOrFinAck)
+            // Emitted exactly where the pre-stream code appended it to the
+            // local `responses` array, which `IPStack` then serialized ahead
+            // of anything `processInboundAcknowledgment` produced below — so
+            // the wire order (control ACK first, then any data segment the
+            // same inbound segment released) is unchanged.
+            emit(dataOrFinAck)
         }
         if finConsumed {
             // RFC 793 §3.5: ESTABLISHED, rcv FIN -> send ACK, CLOSE-WAIT.
@@ -972,8 +1029,6 @@ public actor TCPConnection {
         if segment.flags.contains(.ack) {
             processInboundAcknowledgment(segment, payload: payload)
         }
-
-        return responses
     }
 
     /// RFC 793 §3.9's window-update rule: record `segment`'s advertised
@@ -1119,10 +1174,9 @@ public actor TCPConnection {
     /// wholesale (as this handler used to) left `retransmissionQueue` and
     /// `currentFlightSize()` permanently inflated for the rest of the
     /// connection's life.
-    private func receiveWhileCloseWait(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        guard segment.flags.contains(.ack) else { return [] }
+    private func receiveWhileCloseWait(_ segment: TCPHeader, payload: [UInt8]) {
+        guard segment.flags.contains(.ack) else { return }
         processInboundAcknowledgment(segment, payload: payload)
-        return []
     }
 
     /// RFC 793 §3.5, FIN-WAIT-1: this side has already sent its own FIN
@@ -1134,9 +1188,16 @@ public actor TCPConnection {
     /// is what makes a single incoming FIN+ACK-of-our-FIN segment correctly
     /// land in TIME-WAIT without a separate code path: `localFinAcked` is
     /// already `true` by the time `finConsumed` is checked below.
-    private func receiveWhileFinWait1(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        var responses: [TCPHeader] = []
-
+    ///
+    /// Ordering note for the stream: `processInboundAcknowledgment` runs
+    /// first (it has to — see `localFinAcked` below), so anything it releases
+    /// (a retransmission, or buffered data a reopened window now admits) is
+    /// yielded before this handler's own ACK of the peer's FIN. The
+    /// pre-stream `IPStack` composed those the other way round, putting the
+    /// control ACK first; the new order is the one the state machine actually
+    /// produces, and both are equally valid on the wire (the two segments
+    /// acknowledge independent things in opposite directions).
+    private func receiveWhileFinWait1(_ segment: TCPHeader, payload: [UInt8]) {
         var localFinAcked = false
         if segment.flags.contains(.ack) {
             // MUST be evaluated before `processInboundAcknowledgment` runs:
@@ -1150,7 +1211,7 @@ public actor TCPConnection {
 
         let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
         if let finAck {
-            responses.append(finAck)
+            emit(finAck)
         }
 
         if finConsumed {
@@ -1162,14 +1223,12 @@ public actor TCPConnection {
         } else if localFinAcked {
             state = .finWait2
         }
-
-        return responses
     }
 
     /// RFC 793 §3.5, FIN-WAIT-2: this side's FIN has already been ACKed (the
     /// only way to reach this state, via `receiveWhileFinWait1`); the only
     /// remaining thing being waited for is the peer's own FIN.
-    private func receiveWhileFinWait2(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
+    private func receiveWhileFinWait2(_ segment: TCPHeader, payload: [UInt8]) {
         // This side's FIN is already acknowledged, but data sent *before* it
         // may not be (the peer's ACK of the FIN is cumulative and therefore
         // covers it, but a partial ACK could have moved this connection here
@@ -1180,41 +1239,37 @@ public actor TCPConnection {
         }
 
         let (finAck, finConsumed) = processInboundDataAndFin(segment, payload: payload)
-        var responses: [TCPHeader] = []
         if let finAck {
-            responses.append(finAck)
+            emit(finAck)
         }
         if finConsumed {
             enterTimeWait()
         }
-        return responses
     }
 
     /// RFC 793 §3.5, CLOSING: reached only from FIN-WAIT-1 after this side
     /// has already ACKed the peer's FIN but the peer hasn't yet ACKed this
     /// side's own FIN (the simultaneous-close case). The only remaining
     /// event is that ACK.
-    private func receiveWhileClosing(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        guard segment.flags.contains(.ack) else { return [] }
+    private func receiveWhileClosing(_ segment: TCPHeader, payload: [UInt8]) {
+        guard segment.flags.contains(.ack) else { return }
         let localFinAcked = segmentAcknowledgesLocalFin(segment)
         processInboundAcknowledgment(segment, payload: payload)
-        guard localFinAcked else { return [] }
+        guard localFinAcked else { return }
         enterTimeWait()
-        return []
     }
 
     /// RFC 793 §3.5, LAST-ACK: reached only after this side (having already
     /// been in CLOSE-WAIT) sent its own FIN via `close()`. The only
     /// remaining event is the peer's ACK of that FIN, which completes the
     /// close.
-    private func receiveWhileLastAck(_ segment: TCPHeader, payload: [UInt8]) -> [TCPHeader] {
-        guard segment.flags.contains(.ack) else { return [] }
+    private func receiveWhileLastAck(_ segment: TCPHeader, payload: [UInt8]) {
+        guard segment.flags.contains(.ack) else { return }
         let localFinAcked = segmentAcknowledgesLocalFin(segment)
         processInboundAcknowledgment(segment, payload: payload)
-        guard localFinAcked else { return [] }
+        guard localFinAcked else { return }
         state = .closed
         discardSendState()
-        return []
     }
 
     /// RFC 793 §3.5, TIME-WAIT: this side is only waiting out the 2·MSL
@@ -1225,8 +1280,7 @@ public actor TCPConnection {
     /// that, and getting it wrong risks exactly the kind of state-reentry
     /// bug this task was warned about, so it's left as a documented gap
     /// rather than an untested guess).
-    private func receiveWhileTimeWait(_ segment: TCPHeader) -> [TCPHeader] {
-        []
+    private func receiveWhileTimeWait(_ segment: TCPHeader) {
     }
 
     /// Whether `segment` is a valid, in-range ACK that covers this side's own
@@ -1386,7 +1440,6 @@ public actor TCPConnection {
         outOfOrderSegments = []
         retransmissionQueue = []
         outboundBuffer = []
-        pendingOutboundSegments = []
         timeWaitRemaining = nil
         closeRequested = false
     }
@@ -1396,13 +1449,20 @@ public actor TCPConnection {
     /// it to `.closed` and discarding whatever this side had buffered —
     /// undelivered reads, out-of-order data, and anything still outstanding
     /// for retransmission — since none of it will ever be relevant again.
+    ///
+    /// Both this and `returnToListen()` used to also clear
+    /// `pendingOutboundSegments`, "un-sending" segments that had been queued
+    /// but not yet drained by the caller. There is no equivalent — a segment
+    /// yielded to `outboundPackets` is gone — and nothing is lost by that:
+    /// both routes are only ever reached from `receive(_:payload:)`'s RST
+    /// branch, which runs *before* any state handler and therefore before
+    /// this call could ever have emitted anything.
     private func resetConnection() {
         state = .closed
         readQueue = []
         outOfOrderSegments = []
         retransmissionQueue = []
         outboundBuffer = []
-        pendingOutboundSegments = []
         timeWaitRemaining = nil
         closeRequested = false
     }
@@ -1423,9 +1483,8 @@ public actor TCPConnection {
     /// elsewhere in this stack, e.g. `TCPCongestionController`'s `FlightSize`
     /// note.)
     ///
-    /// Any resulting outbound data segments are appended to
-    /// `pendingOutboundSegments` rather than returned directly — see that
-    /// property's doc comment for why.
+    /// Any resulting outbound data segments go straight to `outboundPackets`,
+    /// in the order produced.
     private func processInboundAcknowledgment(_ segment: TCPHeader, payload: [UInt8]) {
         guard let una = sendUnacknowledged, let nxt = sendNext else { return }
         let ackNumber = segment.acknowledgmentNumber
@@ -1458,7 +1517,9 @@ public actor TCPConnection {
             guard payload.isEmpty, ackNumber == una, !retransmissionQueue.isEmpty else {
                 return
             }
-            pendingOutboundSegments += processDuplicateAcknowledgment(sackBlocks: segment.options.selectiveAcks)
+            for retransmission in processDuplicateAcknowledgment(sackBlocks: segment.options.selectiveAcks) {
+                emit(retransmission)
+            }
             return
         }
 
@@ -1500,14 +1561,15 @@ public actor TCPConnection {
             congestionController.onAckReceived(bytesAcked: newlyAckedBytes, senderMaximumSegmentSize: senderMaximumSegmentSize)
         }
 
-        pendingOutboundSegments += flushOutboundBuffer()
+        flushOutboundBuffer()
         // The flush above is the only place outside `close()` where
         // `outboundBuffer` shrinks, so it's the only place a close that was
         // waiting on the send window can become sendable. Ordered after the
         // flush, never before: the FIN must take the sequence number
-        // *following* everything that flush just queued.
+        // *following* everything that flush just queued — and, now that both
+        // leave through the same stream, must also be *yielded* after it.
         if let fin = emitFinIfFullyFlushed() {
-            pendingOutboundSegments.append(TCPOutboundSegment(header: fin, payload: []))
+            emit(fin)
         }
     }
 
@@ -1602,8 +1664,14 @@ public actor TCPConnection {
     /// fit stays buffered for a later call (from `write()`, or from
     /// `processInboundAcknowledgment(_:payload:)` once an ACK frees up
     /// window space).
-    private func flushOutboundBuffer() -> [TCPOutboundSegment] {
-        guard var cursor = sendNext else { return [] }
+    ///
+    /// The segments are collected locally and only yielded once the loop has
+    /// finished and `sendNext` has been committed — deliberately preserving
+    /// the pre-stream code's emission point (its `return responses`, which
+    /// sat after that same assignment) rather than yielding inline from
+    /// inside the loop.
+    private func flushOutboundBuffer() {
+        guard var cursor = sendNext else { return }
         var responses: [TCPOutboundSegment] = []
 
         while !outboundBuffer.isEmpty {
@@ -1623,7 +1691,9 @@ public actor TCPConnection {
         }
 
         sendNext = cursor
-        return responses
+        for response in responses {
+            emit(response)
+        }
     }
 
     /// The peer's advertised receive window (`receiverWindow`, the raw wire
@@ -1872,11 +1942,11 @@ public actor TCPConnection {
 
 /// An outbound TCP segment paired with its actual payload bytes.
 ///
-/// `TCPHeader` alone (the type `receive(_:payload:)` returns) has no field
-/// for payload — sufficient for that method, since every response it builds
-/// (ACK/SYN-ACK/RST) is payload-free by construction. `write(_:)`,
-/// `advanceTime(by:)`, and `drainPendingOutbound()` generate real *data*
-/// segments, which do carry payload, so they return this pair instead.
+/// `TCPHeader` alone has no field for payload, so it can't be the element
+/// type of `TCPConnection.outboundPackets`: that one stream carries both the
+/// payload-free control segments (ACK/SYN-ACK/RST/FIN) and the real data
+/// segments `write(_:)` and the retransmission paths produce. Control
+/// segments simply travel with an empty `payload`.
 public struct TCPOutboundSegment: Sendable, Equatable {
     public let header: TCPHeader
     public let payload: [UInt8]

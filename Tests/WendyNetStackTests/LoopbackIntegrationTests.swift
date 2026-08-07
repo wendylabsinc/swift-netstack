@@ -55,9 +55,9 @@ import Testing
     @Test func `close after a large write delivers every byte, closes both sides, and leaves no timer work behind`() async throws {
         let payload = (0..<(256 * 1024)).map { UInt8($0 % 256) }
         let (client, server) = try await connectedPair(timeWaitDuration: .milliseconds(100))
-        let harness = LoopbackHarness(client: client, server: server, faultMode: .none)
+        let harness = await LoopbackHarness.make(client: client, server: server, faultMode: .none)
 
-        await harness.seedInitialClientSegments(await client.write(payload))
+        await harness.writeFromClient(payload)
         await harness.closeClient()
 
         var received: [UInt8] = []
@@ -99,8 +99,8 @@ import Testing
         #expect(await client.state == .closed)
         #expect(await server.state == .closed)
         // (c) nothing is left ticking on either side.
-        #expect(await client.advanceTime(by: .seconds(60)).isEmpty)
-        #expect(await server.advanceTime(by: .seconds(60)).isEmpty)
+        #expect(await harness.advanceClientTime(by: .seconds(60)).isEmpty)
+        #expect(await harness.advanceServerTime(by: .seconds(60)).isEmpty)
     }
 }
 
@@ -120,10 +120,9 @@ import Testing
 /// forward progress into a clear test failure instead of an indefinite hang.
 private func runLoopback(faultMode: LoopbackHarness.FaultMode, payload: [UInt8]) async throws -> [UInt8] {
     let (client, server) = try await connectedPair()
-    let harness = LoopbackHarness(client: client, server: server, faultMode: faultMode)
+    let harness = await LoopbackHarness.make(client: client, server: server, faultMode: faultMode)
 
-    let initialSegments = await client.write(payload)
-    await harness.seedInitialClientSegments(initialSegments)
+    await harness.writeFromClient(payload)
 
     var received: [UInt8] = []
     var consecutiveStalls = 0
@@ -178,16 +177,18 @@ private func connectedPair(
     let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000), timeWaitDuration: timeWaitDuration)
 
     let syn = await client.openActively(localPort: 50_000, remotePort: 80)
-    let synAckResponses = await server.receive(syn, payload: [])
-    guard let synAck = synAckResponses.first else {
+    await server.receive(syn, payload: [])
+    let synAckResponses = await collectExactly(1, from: server.outboundPackets)
+    guard let synAck = synAckResponses.first?.header else {
         throw LoopbackHandshakeError(step: "server did not respond to the client's SYN with a SYN-ACK")
     }
 
-    let finalAcks = await client.receive(synAck, payload: [])
-    guard let finalAck = finalAcks.first else {
+    await client.receive(synAck, payload: [])
+    let finalAcks = await collectExactly(1, from: client.outboundPackets)
+    guard let finalAck = finalAcks.first?.header else {
         throw LoopbackHandshakeError(step: "client did not respond to the server's SYN-ACK with a final ACK")
     }
-    _ = await server.receive(finalAck, payload: [])
+    await server.receive(finalAck, payload: [])
 
     guard await client.state == .established, await server.state == .established else {
         throw LoopbackHandshakeError(step: "handshake did not leave both sides established")
@@ -269,54 +270,130 @@ private actor LoopbackHarness {
     /// after it so the two can be emitted swapped.
     private var heldForReorder: TCPOutboundSegment?
 
-    init(client: TCPConnection, server: TCPConnection, faultMode: FaultMode) {
+    /// How many segments this harness has already taken off each side's
+    /// `outboundPackets` stream. Seeded by `make(client:server:faultMode:)`
+    /// from whatever `connectedPair()`'s handshake already consumed, so the
+    /// first drain here doesn't try to re-read segments that are gone.
+    private var clientDrained = 0
+    private var serverDrained = 0
+
+    private init(client: TCPConnection, server: TCPConnection, faultMode: FaultMode) {
         self.client = client
         self.server = server
         self.faultMode = faultMode
     }
 
-    /// Seeds the very first batch of client -> server segments: `write()`'s
-    /// own return value, which -- unlike every later flush -- isn't
-    /// available via `drainPendingOutbound()`. Subject to the same fault
-    /// injection as every other client send.
-    func seedInitialClientSegments(_ segments: [TCPOutboundSegment]) {
+    /// The only way to build a harness: an actor's `init` can't `await`, and
+    /// the drain watermarks above have to be read off both connections
+    /// before the first pump round.
+    static func make(client: TCPConnection, server: TCPConnection, faultMode: FaultMode) async -> LoopbackHarness {
+        let harness = LoopbackHarness(client: client, server: server, faultMode: faultMode)
+        await harness.primeDrainWatermarks()
+        return harness
+    }
+
+    private func primeDrainWatermarks() async {
+        clientDrained = await client.outboundSegmentsEmitted
+        serverDrained = await server.outboundSegmentsEmitted
+    }
+
+    /// Everything `client` has put on its outbound stream since the last
+    /// call, in production order.
+    ///
+    /// The count comes from the connection's own monotonic
+    /// `outboundSegmentsEmitted`, because an `AsyncStream` cannot say
+    /// "nothing more is buffered" — `next()` would simply suspend. Every
+    /// element counted here is already buffered by the time this runs
+    /// (`TCPConnection` is an actor and yields synchronously), so no `next()`
+    /// below actually suspends.
+    private func drainClient() async -> [TCPOutboundSegment] {
+        let emitted = await client.outboundSegmentsEmitted
+        guard emitted > clientDrained else { return [] }
+        var iterator = client.outboundPackets.makeAsyncIterator()
+        var segments: [TCPOutboundSegment] = []
+        for _ in 0..<(emitted - clientDrained) {
+            guard let next = await iterator.next() else { break }
+            segments.append(next)
+        }
+        clientDrained += segments.count
+        return segments
+    }
+
+    /// `drainClient()`'s counterpart for the server side.
+    private func drainServer() async -> [TCPOutboundSegment] {
+        let emitted = await server.outboundSegmentsEmitted
+        guard emitted > serverDrained else { return [] }
+        var iterator = server.outboundPackets.makeAsyncIterator()
+        var segments: [TCPOutboundSegment] = []
+        for _ in 0..<(emitted - serverDrained) {
+            guard let next = await iterator.next() else { break }
+            segments.append(next)
+        }
+        serverDrained += segments.count
+        return segments
+    }
+
+    /// Enqueues everything the client has newly produced, subject to
+    /// `faultMode`.
+    ///
+    /// Every client -> server segment now goes through `applyFault`, where
+    /// the pre-stream harness faulted only the ones it could tell apart by
+    /// which API they came back from (`write`/`close`/`advanceTime`/
+    /// `drainPendingOutbound`) and exempted the control ACKs that
+    /// `receive(_:payload:)` returned. One stream can't make that
+    /// distinction — and doesn't need to: in every test in this file the
+    /// server sends no data at all, so the client emits nothing *but* data
+    /// segments in the faulted direction, and the two rules coincide.
+    private func enqueueFromClient(_ segments: [TCPOutboundSegment]) {
         for segment in segments {
             clientToServer.append(contentsOf: applyFault(segment))
         }
     }
 
+    /// The local application on the client side calling `write()`.
+    func writeFromClient(_ payload: [UInt8]) async {
+        await client.write(payload)
+        enqueueFromClient(await drainClient())
+    }
+
     /// Advances the client's clock (the test-driving hook for its
     /// retransmission timer), enqueuing whatever it retransmits as a result
     /// -- itself subject to `faultMode`, exactly like any other send
-    /// attempt.
-    func advanceClientTime(by duration: Duration) async {
-        let retransmissions = await client.advanceTime(by: duration)
-        for segment in retransmissions {
-            clientToServer.append(contentsOf: applyFault(segment))
-        }
+    /// attempt. Returns those segments as sent (pre-fault) so a test can
+    /// assert that a clock advance produced nothing at all.
+    @discardableResult
+    func advanceClientTime(by duration: Duration) async -> [TCPOutboundSegment] {
+        await client.advanceTime(by: duration)
+        let retransmissions = await drainClient()
+        enqueueFromClient(retransmissions)
+        return retransmissions
     }
 
     /// Advances the server's clock, enqueuing whatever it retransmits. The
     /// server -> client direction is never faulted (see this type's doc
     /// comment), so unlike `advanceClientTime` this bypasses `applyFault`.
-    func advanceServerTime(by duration: Duration) async {
-        serverToClient.append(contentsOf: await server.advanceTime(by: duration))
+    @discardableResult
+    func advanceServerTime(by duration: Duration) async -> [TCPOutboundSegment] {
+        await server.advanceTime(by: duration)
+        let retransmissions = await drainServer()
+        serverToClient.append(contentsOf: retransmissions)
+        return retransmissions
     }
 
     /// The local application on the client side calling `close()`. Its FIN
-    /// may come back immediately (buffer already drained) or later via
-    /// `drainPendingOutbound()` once an inbound ACK opens enough window --
-    /// `pumpAndRead` picks up the latter automatically.
+    /// may come out immediately (buffer already drained) or later, once an
+    /// inbound ACK opens enough window -- `pumpAndRead` picks up the latter
+    /// automatically.
     func closeClient() async {
-        for header in await client.close() {
-            clientToServer.append(contentsOf: applyFault(TCPOutboundSegment(header: header, payload: [])))
-        }
+        await client.close()
+        enqueueFromClient(await drainClient())
     }
 
     /// The server application's own `close()`, completing the graceful
     /// close from CLOSE-WAIT.
     func closeServer() async {
-        serverToClient.append(contentsOf: await server.close().map { TCPOutboundSegment(header: $0, payload: []) })
+        await server.close()
+        serverToClient.append(contentsOf: await drainServer())
     }
 
     /// Whether either direction's queue currently holds an undelivered
@@ -330,10 +407,11 @@ private actor LoopbackHarness {
 
     /// One pump round: drains whatever the client has newly generated since
     /// the last call (buffered data a freshly reopened window now admits, or
-    /// a fast-retransmit triggered by duplicate ACKs -- both surfaced via
-    /// `drainPendingOutbound()`, subject to fault injection), delivers
-    /// everything currently queued in both directions to its destination,
-    /// and returns whatever new bytes the server has for `read()`.
+    /// a fast-retransmit triggered by duplicate ACKs -- both now arriving on
+    /// `outboundPackets` like everything else, subject to fault injection),
+    /// delivers everything currently queued in both directions to its
+    /// destination, and returns whatever new bytes the server has for
+    /// `read()`.
     ///
     /// Delivering a segment to its destination can itself generate more
     /// traffic in the *other* direction (an ACK, or -- for the client,
@@ -342,28 +420,22 @@ private actor LoopbackHarness {
     /// fully settles everything reachable in one round, without the caller
     /// needing to know how many hops that took.
     func pumpAndRead() async -> [UInt8]? {
-        let newFromClient = await client.drainPendingOutbound()
-        for segment in newFromClient {
-            clientToServer.append(contentsOf: applyFault(segment))
-        }
+        enqueueFromClient(await drainClient())
 
         while !clientToServer.isEmpty {
             let segment = clientToServer.removeFirst()
-            let acks = await server.receive(segment.header, payload: segment.payload)
-            serverToClient.append(contentsOf: acks.map { TCPOutboundSegment(header: $0, payload: []) })
+            await server.receive(segment.header, payload: segment.payload)
+            // Covers both the ACKs this segment draws and (for symmetry, and
+            // so this harness stays correct if a future test ever has the
+            // server `write()`) any data the server produces as a side
+            // effect. The server -> client direction is never faulted.
+            serverToClient.append(contentsOf: await drainServer())
         }
-
-        // The server never calls `write()` in this file's tests, so this is
-        // always empty in practice -- drained anyway for symmetry with the
-        // client side, so this harness stays correct if a future test in
-        // this file ever does have the server send real data.
-        let newFromServer = await server.drainPendingOutbound()
-        serverToClient.append(contentsOf: newFromServer)
 
         while !serverToClient.isEmpty {
             let segment = serverToClient.removeFirst()
-            let responses = await client.receive(segment.header, payload: segment.payload)
-            clientToServer.append(contentsOf: responses.map { TCPOutboundSegment(header: $0, payload: []) })
+            await client.receive(segment.header, payload: segment.payload)
+            enqueueFromClient(await drainClient())
         }
 
         return await server.read()

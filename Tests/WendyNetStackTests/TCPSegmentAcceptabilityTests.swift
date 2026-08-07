@@ -22,14 +22,19 @@ import Testing
         var poison = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500_000_000), acknowledgmentNumber: .init(1001))
         poison.flags = [.ack]
         poison.window = 0
-        _ = await connection.receive(poison, payload: [])
+        await connection.receive(poison, payload: [])
+        // Rejected at the acceptability gate, which per §3.9 answers with a
+        // bare ACK at RCV.NXT; consumed here so the write below is the only
+        // thing left on the stream.
+        _ = await collectExactly(1, from: connection.outboundPackets)
 
         var freshUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(700), acknowledgmentNumber: .init(1001))
         freshUpdate.flags = [.ack]
         freshUpdate.window = 300
-        _ = await connection.receive(freshUpdate, payload: [])
+        await connection.receive(freshUpdate, payload: [])
 
-        let sent = await connection.write(Array(repeating: 0xFF, count: 300))
+        await connection.write(Array(repeating: 0xFF, count: 300))
+        let sent = await collectExactly(3, from: connection.outboundPackets)
         let totalBytesSent = sent.reduce(0) { $0 + $1.payload.count }
         #expect(totalBytesSent == 300)
     }
@@ -43,23 +48,24 @@ import Testing
 
         var farAhead = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(9_000_000), acknowledgmentNumber: .init(1001))
         farAhead.flags = [.ack]
-        let response = await connection.receive(farAhead, payload: [0xAA, 0xBB])
+        await connection.receive(farAhead, payload: [0xAA, 0xBB])
+        let response = await collectExactly(1, from: connection.outboundPackets)
 
         #expect(response.count == 1)
-        #expect(response[0].flags == [.ack])
-        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))  // RCV.NXT, unmoved
-        #expect(response[0].sequenceNumber == TCPSequenceNumber(1001))  // SND.NXT
+        #expect(response[0].header.flags == [.ack])
+        #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(501))  // RCV.NXT, unmoved
+        #expect(response[0].header.sequenceNumber == TCPSequenceNumber(1001))  // SND.NXT
 
         // The payload must not have been buffered out-of-order either: a
         // segment 9 million bytes ahead of RCV.NXT is not something this
         // connection should be holding memory for.
-        #expect(response[0].options.selectiveAcks.isEmpty)
+        #expect(response[0].header.options.selectiveAcks.isEmpty)
 
         // And the gap it would have created must not exist: the genuinely
         // next in-order segment is delivered normally.
         var inOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         inOrder.flags = [.ack]
-        _ = await connection.receive(inOrder, payload: [0x01, 0x02])
+        await connection.receive(inOrder, payload: [0x01, 0x02])
         #expect(await connection.read() == [0x01, 0x02])
     }
 
@@ -71,14 +77,17 @@ import Testing
 
         var atEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501 + 65_534), acknowledgmentNumber: .init(1001))
         atEdge.flags = [.ack]
-        let inside = await connection.receive(atEdge, payload: [])
+        let inside = await outboundSegments(from: connection) {
+            await connection.receive(atEdge, payload: [])
+        }
         #expect(inside.isEmpty)  // acceptable: processed normally, and a bare ACK carries no reply
 
         var pastEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501 + 65_535), acknowledgmentNumber: .init(1001))
         pastEdge.flags = [.ack]
-        let outside = await connection.receive(pastEdge, payload: [])
+        await connection.receive(pastEdge, payload: [])
+        let outside = await collectExactly(1, from: connection.outboundPackets)
         #expect(outside.count == 1)  // not acceptable: bare ACK in reply
-        #expect(outside[0].acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(outside[0].header.acknowledgmentNumber == TCPSequenceNumber(501))
     }
 
     @Test func `with window scaling negotiated the acceptable window is the scaled one this side actually advertised`() async throws {
@@ -96,26 +105,28 @@ import Testing
         // reading and acceptable under the scaled one.
         var beyondUnscaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(100_501), acknowledgmentNumber: .init(1001))
         beyondUnscaledEdge.flags = [.ack]
-        let response = await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+        await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+        let response = await collectExactly(1, from: connection.outboundPackets)
 
         // Accepted means "buffered out of order and SACKed", not "dropped with
         // a bare ACK": the SACK block is the observable proof the payload was
         // actually retained rather than discarded at the acceptability gate.
         #expect(response.count == 1)
-        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))  // still the cumulative position
-        #expect(response[0].options.selectiveAcks.count == 1)
-        #expect(response[0].options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
-        #expect(response[0].options.selectiveAcks.first?.1 == TCPSequenceNumber(100_503))
+        #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(501))  // still the cumulative position
+        #expect(response[0].header.options.selectiveAcks.count == 1)
+        #expect(response[0].header.options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
+        #expect(response[0].header.options.selectiveAcks.first?.1 == TCPSequenceNumber(100_503))
 
         // The scaled window is not unbounded either: past `RCV.NXT + (65535 << 7)`
         // a segment is still unacceptable, and is answered with a bare,
         // SACK-preserving ACK rather than being buffered.
         var beyondScaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501 + 8_388_480), acknowledgmentNumber: .init(1001))
         beyondScaledEdge.flags = [.ack]
-        let rejected = await connection.receive(beyondScaledEdge, payload: [0xCC])
+        await connection.receive(beyondScaledEdge, payload: [0xCC])
+        let rejected = await collectExactly(1, from: connection.outboundPackets)
         #expect(rejected.count == 1)
-        #expect(rejected[0].options.selectiveAcks.count == 1)  // unchanged: only the first segment is held
-        #expect(rejected[0].options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
+        #expect(rejected[0].header.options.selectiveAcks.count == 1)  // unchanged: only the first segment is held
+        #expect(rejected[0].header.options.selectiveAcks.first?.0 == TCPSequenceNumber(100_501))
     }
 
     @Test func `without window scaling negotiated the acceptable window stays unscaled`() async throws {
@@ -127,11 +138,12 @@ import Testing
 
         var beyondUnscaledEdge = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(100_501), acknowledgmentNumber: .init(1001))
         beyondUnscaledEdge.flags = [.ack]
-        let response = await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+        await connection.receive(beyondUnscaledEdge, payload: [0xAA, 0xBB])
+        let response = await collectExactly(1, from: connection.outboundPackets)
 
         #expect(response.count == 1)
-        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))
-        #expect(response[0].options.selectiveAcks.isEmpty)  // dropped, not buffered
+        #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(response[0].header.options.selectiveAcks.isEmpty)  // dropped, not buffered
     }
 
     @Test func `an inbound RST outside the receive window is ignored rather than destroying the connection`() async throws {
@@ -144,7 +156,9 @@ import Testing
 
         var blindReset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(123_456), acknowledgmentNumber: .init(1001))
         blindReset.flags = [.rst]
-        let response = await connection.receive(blindReset, payload: [])
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(blindReset, payload: [])
+        }
 
         #expect(response.isEmpty)  // dropped silently: no ACK for an unacceptable RST
         #expect(await connection.state == .established)
@@ -155,15 +169,17 @@ import Testing
 
         var reset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         reset.flags = [.rst]
-        _ = await connection.receive(reset, payload: [])
+        await connection.receive(reset, payload: [])
 
         #expect(await connection.state == .closed)
     }
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an
-/// established connection as their starting point. Mirrors the private
-/// helper of the same name/shape in this target's other test files.
+/// established connection as their starting point, consuming the one segment
+/// (the SYN-ACK) that handshake puts on `outboundPackets` so each test starts
+/// with an empty stream. Mirrors the private helper of the same name/shape in
+/// this target's other test files.
 private func establishedConnection(
     senderMaximumSegmentSize: Int = 536,
     localWindowScaleShift: UInt8? = nil,
@@ -177,10 +193,11 @@ private func establishedConnection(
     var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
     syn.flags = [.syn]
     syn.options.windowScale = peerWindowScaleShift
-    _ = await connection.receive(syn, payload: [])
+    await connection.receive(syn, payload: [])
+    _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
     ack.window = 65535
-    _ = await connection.receive(ack, payload: [])
+    await connection.receive(ack, payload: [])  // completes the handshake; emits nothing
     return connection
 }

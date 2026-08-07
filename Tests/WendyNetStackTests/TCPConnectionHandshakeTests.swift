@@ -8,24 +8,28 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        let response = await connection.receive(syn, payload: [])
+        await connection.receive(syn, payload: [])
+        let response = await collectExactly(1, from: connection.outboundPackets)
 
         #expect(await connection.state == .synReceived)
         #expect(response.count == 1)
-        #expect(response[0].flags == [.syn, .ack])
-        #expect(response[0].sequenceNumber == TCPSequenceNumber(1000))
-        #expect(response[0].acknowledgmentNumber == TCPSequenceNumber(501))
+        #expect(response[0].header.flags == [.syn, .ack])
+        #expect(response[0].header.sequenceNumber == TCPSequenceNumber(1000))
+        #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(501))
     }
 
     @Test func `completes the handshake on receiving the final ack`() async {
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        _ = await connection.receive(syn, payload: [])
+        await connection.receive(syn, payload: [])
+        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
-        let response = await connection.receive(ack, payload: [])
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         #expect(await connection.state == .established)
         #expect(response.isEmpty)  // a bare ACK completing the handshake needs no response
@@ -35,12 +39,15 @@ import Testing
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        _ = await connection.receive(syn, payload: [])
-        let secondResponse = await connection.receive(syn, payload: [])  // retransmitted SYN
+        await connection.receive(syn, payload: [])
+        _ = await collectExactly(1, from: connection.outboundPackets)  // the first SYN-ACK
+
+        await connection.receive(syn, payload: [])  // retransmitted SYN
+        let secondResponse = await collectExactly(1, from: connection.outboundPackets)
 
         #expect(await connection.state == .synReceived)
         #expect(secondResponse.count == 1)
-        #expect(secondResponse[0].sequenceNumber == TCPSequenceNumber(1000))  // same ISS, not re-randomized
+        #expect(secondResponse[0].header.sequenceNumber == TCPSequenceNumber(1000))  // same ISS, not re-randomized
     }
 
     @Test func `every sequence-consuming handshake segment advertises a real receive window`() async {
@@ -57,13 +64,15 @@ import Testing
         let syn = await client.openActively(localPort: 50_000, remotePort: 80)
         #expect(syn.window == 65535)
 
-        let synAck = await server.receive(syn, payload: [])
+        await server.receive(syn, payload: [])
+        let synAck = await collectExactly(1, from: server.outboundPackets)
         #expect(synAck.count == 1)
-        #expect(synAck[0].window == 65535)
+        #expect(synAck[0].header.window == 65535)
 
-        let finalAck = await client.receive(synAck[0], payload: [])
+        await client.receive(synAck[0].header, payload: [])
+        let finalAck = await collectExactly(1, from: client.outboundPackets)
         #expect(finalAck.count == 1)
-        #expect(finalAck[0].window == 65535)
+        #expect(finalAck[0].header.window == 65535)
     }
 
     @Test func `both handshake completions record the peer's advertised window rather than the generous default`() async {
@@ -77,11 +86,11 @@ import Testing
         let server = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        _ = await server.receive(syn, payload: [])
+        await server.receive(syn, payload: [])
         var finalAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         finalAck.flags = [.ack]
         finalAck.window = 4096
-        _ = await server.receive(finalAck, payload: [])
+        await server.receive(finalAck, payload: [])
         #expect(await server.debugEffectiveReceiverWindow == 4096)
 
         // Active side (SYN-SENT): learned from the SYN-ACK.
@@ -90,7 +99,7 @@ import Testing
         var synAck = TCPHeader(sourcePort: 80, destinationPort: 50_000, sequenceNumber: .init(7000), acknowledgmentNumber: .init(2001))
         synAck.flags = [.syn, .ack]
         synAck.window = 4096
-        _ = await client.receive(synAck, payload: [])
+        await client.receive(synAck, payload: [])
         #expect(await client.debugEffectiveReceiverWindow == 4096)
     }
 
@@ -98,12 +107,14 @@ import Testing
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        _ = await connection.receive(syn, payload: [])
+        await connection.receive(syn, payload: [])
+        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
 
         var badAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(9999))
         badAck.flags = [.ack]
-        let response = await connection.receive(badAck, payload: [])
+        await connection.receive(badAck, payload: [])
+        let response = await collectExactly(1, from: connection.outboundPackets)
 
-        #expect(response.contains { $0.flags.contains(.rst) })
+        #expect(response.contains { $0.header.flags.contains(.rst) })
     }
 }

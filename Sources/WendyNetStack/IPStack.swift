@@ -72,6 +72,23 @@ public actor IPStack {
     /// `.closed` is explicitly out of scope — see the brief).
     private var connections: [FourTuple: TCPConnection] = [:]
 
+    /// How many segments this stack has already taken off each connection's
+    /// `outboundPackets` stream.
+    ///
+    /// `TCPConnection` no longer *returns* the segments an action produced —
+    /// they all leave through one `AsyncStream` — but every method on this
+    /// type still hands its caller the concrete `[[UInt8]]` a single action
+    /// produced, so this stack has to take exactly the segments that action
+    /// emitted and no more. An `AsyncStream` can't report "nothing further is
+    /// buffered" (its `next()` would simply suspend), so the count comes from
+    /// the connection's own monotonic `outboundSegmentsEmitted` and this
+    /// watermark records how much of it has already been consumed here.
+    ///
+    /// Transitional: Task 15 restructures this type to consume each
+    /// connection's stream continuously, at which point both this dictionary
+    /// and `TCPConnection.outboundSegmentsEmitted` go away.
+    private var drainedOutboundCounts: [FourTuple: Int] = [:]
+
     /// Installed via `onNewTCPConnection(_:)`; fired exactly once per newly
     /// created `TCPConnection` (i.e. once per previously-unseen 4-tuple's
     /// first inbound SYN), never for a segment dispatched to an
@@ -248,21 +265,19 @@ public actor IPStack {
             return []
         }
 
-        // `receive(_:payload:)`'s own return value carries only payload-free
-        // control segments (ACK/SYN-ACK/RST). Processing an inbound segment
-        // can *also* generate real data segments as a side effect — a
+        // Processing an inbound segment produces control segments
+        // (ACK/SYN-ACK/RST) and, often, real data segments too — a
         // retransmission, a fast retransmit, previously-buffered `write()`
         // data that a newly-reopened window finally admits, or the FIN of a
-        // close that was waiting on that window — and those are queued for
-        // `drainPendingOutbound()` instead, since they carry payload bytes a
-        // bare `TCPHeader` has no field for. Draining them here is what
-        // makes them actually leave this stack; without it every one of them
-        // was stranded inside the connection forever.
-        let responseHeaders = await connection.receive(tcpHeader, payload: tcpPayload)
-        var outbound = responseHeaders.map { TCPOutboundSegment(header: $0, payload: []) }
-        outbound += await connection.drainPendingOutbound()
+        // close that was waiting on that window. All of them arrive on the
+        // one `outboundPackets` stream, in the order the state machine
+        // produced them, so a single drain now covers what used to need both
+        // a return value and a separate `drainPendingOutbound()` call (the
+        // omission of which stranded every data segment inside the
+        // connection forever).
+        await connection.receive(tcpHeader, payload: tcpPayload)
 
-        return packets(for: outbound, on: key)
+        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
     /// Writes `data` to `connection` (previously handed to a handler
@@ -276,9 +291,8 @@ public actor IPStack {
     /// arrived addressed to it).
     public func sendTCP(_ data: [UInt8], on connection: TCPConnection) async -> [[UInt8]] {
         guard let key = fourTuple(for: connection) else { return [] }
-        var segments = await connection.write(data)
-        segments += await connection.drainPendingOutbound()
-        return packets(for: segments, on: key)
+        await connection.write(data)
+        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
     /// Closes `connection` (RFC 793 §3.5's CLOSE) and returns the resulting
@@ -287,11 +301,16 @@ public actor IPStack {
     /// the close pending and releases the FIN once a later inbound ACK
     /// drains the buffer — at which point it comes out of `receive(_:)` (or
     /// `outboundPackets(for:)`) like any other side-effect segment.
+    ///
+    /// When the FIN *does* come back immediately, it is now correctly ordered
+    /// after whatever data the same `close()` call flushed: both come off one
+    /// stream in production order, where this method used to serialize
+    /// `close()`'s FIN ahead of `drainPendingOutbound()`'s data and so put the
+    /// FIN on the wire before the bytes it sequence-follows.
     public func closeTCP(on connection: TCPConnection) async -> [[UInt8]] {
         guard let key = fourTuple(for: connection) else { return [] }
-        var segments = (await connection.close()).map { TCPOutboundSegment(header: $0, payload: []) }
-        segments += await connection.drainPendingOutbound()
-        return packets(for: segments, on: key)
+        await connection.close()
+        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
     /// Advances `connection`'s notion of elapsed time — the hook a caller's
@@ -300,19 +319,43 @@ public actor IPStack {
     /// (RFC 6298 §5.4), or nothing at all if nothing is overdue.
     public func advanceTime(by duration: Duration, on connection: TCPConnection) async -> [[UInt8]] {
         guard let key = fourTuple(for: connection) else { return [] }
-        var segments = await connection.advanceTime(by: duration)
-        segments += await connection.drainPendingOutbound()
-        return packets(for: segments, on: key)
+        await connection.advanceTime(by: duration)
+        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
-    /// Serializes whatever `connection` currently has queued as a side
-    /// effect of earlier processing, without driving it further. Rarely
-    /// needed — `receive(_:)`, `sendTCP(_:on:)`, `closeTCP(on:)` and
+    /// Serializes whatever `connection` has emitted since this stack last
+    /// drained it, without driving it further. Rarely needed —
+    /// `receive(_:)`, `sendTCP(_:on:)`, `closeTCP(on:)` and
     /// `advanceTime(by:on:)` all drain as they go — but available for a
     /// caller that reaches a `TCPConnection`'s own API directly.
     public func outboundPackets(for connection: TCPConnection) async -> [[UInt8]] {
         guard let key = fourTuple(for: connection) else { return [] }
-        return packets(for: await connection.drainPendingOutbound(), on: key)
+        return packets(for: await drainOutbound(from: connection, on: key), on: key)
+    }
+
+    /// Takes everything `connection` has yielded to its `outboundPackets`
+    /// stream since this stack last drained it, and advances the watermark.
+    ///
+    /// Reads exactly `outboundSegmentsEmitted - alreadyDrained` elements, a
+    /// count that is by construction already buffered: `TCPConnection` is an
+    /// actor and yields synchronously, so every segment an action produced is
+    /// in the stream before the `await` on that action returns here. That is
+    /// what makes each `next()` below return without ever actually
+    /// suspending, and therefore what keeps this drain from blocking on a
+    /// stream that has no way to say "nothing more right now".
+    private func drainOutbound(from connection: TCPConnection, on key: FourTuple) async -> [TCPOutboundSegment] {
+        let emitted = await connection.outboundSegmentsEmitted
+        let alreadyDrained = drainedOutboundCounts[key] ?? 0
+        guard emitted > alreadyDrained else { return [] }
+
+        var iterator = connection.outboundPackets.makeAsyncIterator()
+        var segments: [TCPOutboundSegment] = []
+        for _ in 0..<(emitted - alreadyDrained) {
+            guard let next = await iterator.next() else { break }
+            segments.append(next)
+        }
+        drainedOutboundCounts[key] = alreadyDrained + segments.count
+        return segments
     }
 
     /// The 4-tuple `connection` is filed under, or `nil` if this stack
