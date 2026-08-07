@@ -177,18 +177,22 @@ private func connectedPair(
     let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000), timeWaitDuration: timeWaitDuration)
 
     let syn = await client.openActively(localPort: 50_000, remotePort: 80)
-    await server.receive(syn, payload: [])
-    let synAckResponses = await collectExactly(1, from: server.outboundPackets)
+    let synAckResponses = await outboundSegments(from: server) {
+        await server.receive(syn, payload: [])
+    }
     guard let synAck = synAckResponses.first?.header else {
         throw LoopbackHandshakeError(step: "server did not respond to the client's SYN with a SYN-ACK")
     }
 
-    await client.receive(synAck, payload: [])
-    let finalAcks = await collectExactly(1, from: client.outboundPackets)
+    let finalAcks = await outboundSegments(from: client) {
+        await client.receive(synAck, payload: [])
+    }
     guard let finalAck = finalAcks.first?.header else {
         throw LoopbackHandshakeError(step: "client did not respond to the server's SYN-ACK with a final ACK")
     }
-    await server.receive(finalAck, payload: [])
+    await outboundSegments(from: server) {
+        await server.receive(finalAck, payload: [])
+    }
 
     guard await client.state == .established, await server.state == .established else {
         throw LoopbackHandshakeError(step: "handshake did not leave both sides established")
@@ -306,30 +310,36 @@ private actor LoopbackHarness {
     /// element counted here is already buffered by the time this runs
     /// (`TCPConnection` is an actor and yields synchronously), so no `next()`
     /// below actually suspends.
+    /// The watermark is advanced before the first `next()`, matching
+    /// `IPStack.drainOutbound`: every `await` in here gives up this actor's
+    /// isolation, so reserving the range up front is what stops two
+    /// interleaved drains from both waiting on elements the other took.
     private func drainClient() async -> [TCPOutboundSegment] {
         let emitted = await client.outboundSegmentsEmitted
-        guard emitted > clientDrained else { return [] }
+        let alreadyDrained = clientDrained
+        guard emitted > alreadyDrained else { return [] }
+        clientDrained = emitted
         var iterator = client.outboundPackets.makeAsyncIterator()
         var segments: [TCPOutboundSegment] = []
-        for _ in 0..<(emitted - clientDrained) {
+        for _ in 0..<(emitted - alreadyDrained) {
             guard let next = await iterator.next() else { break }
             segments.append(next)
         }
-        clientDrained += segments.count
         return segments
     }
 
     /// `drainClient()`'s counterpart for the server side.
     private func drainServer() async -> [TCPOutboundSegment] {
         let emitted = await server.outboundSegmentsEmitted
-        guard emitted > serverDrained else { return [] }
+        let alreadyDrained = serverDrained
+        guard emitted > alreadyDrained else { return [] }
+        serverDrained = emitted
         var iterator = server.outboundPackets.makeAsyncIterator()
         var segments: [TCPOutboundSegment] = []
-        for _ in 0..<(emitted - serverDrained) {
+        for _ in 0..<(emitted - alreadyDrained) {
             guard let next = await iterator.next() else { break }
             segments.append(next)
         }
-        serverDrained += segments.count
         return segments
     }
 

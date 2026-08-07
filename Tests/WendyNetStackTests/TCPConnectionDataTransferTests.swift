@@ -7,8 +7,9 @@ import Testing
 
         var data = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data.flags = [.ack]
-        await connection.receive(data, payload: [0x01, 0x02, 0x03])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(data, payload: [0x01, 0x02, 0x03])
+        }
 
         let read = await connection.read()
         #expect(read == [0x01, 0x02, 0x03])
@@ -20,8 +21,9 @@ import Testing
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
-        await connection.receive(outOfOrder, payload: [0xAA, 0xBB])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(outOfOrder, payload: [0xAA, 0xBB])
+        }
 
         let read = await connection.read()
         #expect(read == nil || read?.isEmpty == true)
@@ -33,11 +35,15 @@ import Testing
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(504), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
-        await connection.receive(outOfOrder, payload: [0xAA, 0xBB, 0xCC])
+        await outboundSegments(from: connection) {
+            await connection.receive(outOfOrder, payload: [0xAA, 0xBB, 0xCC])
+        }
 
         var gapFiller = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         gapFiller.flags = [.ack]
-        await connection.receive(gapFiller, payload: [0x01, 0x02, 0x03])
+        await outboundSegments(from: connection) {
+            await connection.receive(gapFiller, payload: [0x01, 0x02, 0x03])
+        }
 
         let read = await connection.read()
         #expect(read == [0x01, 0x02, 0x03, 0xAA, 0xBB, 0xCC])
@@ -56,14 +62,16 @@ import Testing
 
         var data = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data.flags = [.ack]
-        await connection.receive(data, payload: [0x01, 0x02, 0x03])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the first ACK
+        await outboundSegments(from: connection) {
+            await connection.receive(data, payload: [0x01, 0x02, 0x03])
+        }
         let firstRead = await connection.read()
         #expect(firstRead == [0x01, 0x02, 0x03])
 
         // Peer retransmits the exact same segment (as if our ACK were lost).
-        await connection.receive(data, payload: [0x01, 0x02, 0x03])
-        let retransmitResponse = await collectExactly(1, from: connection.outboundPackets)
+        let retransmitResponse = await outboundSegments(from: connection) {
+            await connection.receive(data, payload: [0x01, 0x02, 0x03])
+        }
 
         let secondRead = await connection.read()
         #expect(secondRead == nil || secondRead?.isEmpty == true)  // not re-delivered
@@ -72,21 +80,24 @@ import Testing
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an
-/// established connection as their starting point, consuming the one segment
-/// (the SYN-ACK) that handshake puts on `outboundPackets` so each test starts
-/// with an empty stream.
+/// established connection as their starting point, consuming everything that
+/// handshake puts on `outboundPackets` so each test starts with an empty
+/// stream.
 private func establishedConnection() async throws -> TCPConnection {
     let connection = TCPConnection(localISS: .init(1000))
     var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
     syn.flags = [.syn]
-    await connection.receive(syn, payload: [])
-    _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+    await outboundSegments(from: connection) {
+        await connection.receive(syn, payload: [])
+    }
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
     // A real peer always advertises a receive window in its final
     // handshake ACK; this connection now records it (RFC 793 §3.9's
     // SYN-RECEIVED rule) instead of assuming UInt16.max.
     ack.window = 65535
-    await connection.receive(ack, payload: [])  // completes the handshake; emits nothing
+    await outboundSegments(from: connection) {
+        await connection.receive(ack, payload: [])
+    }
     return connection
 }

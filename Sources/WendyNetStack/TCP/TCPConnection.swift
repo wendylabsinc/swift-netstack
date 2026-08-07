@@ -1228,6 +1228,17 @@ public actor TCPConnection {
     /// RFC 793 §3.5, FIN-WAIT-2: this side's FIN has already been ACKed (the
     /// only way to reach this state, via `receiveWhileFinWait1`); the only
     /// remaining thing being waited for is the peer's own FIN.
+    ///
+    /// Ordering note for the stream, identical to `receiveWhileFinWait1`'s:
+    /// `processInboundAcknowledgment` runs first, so anything it releases is
+    /// yielded ahead of this handler's own ACK of the peer's FIN, inverting
+    /// the "control ACK first, then side-effect data" order the pre-stream
+    /// `IPStack` composed. Benign for the same reason — the two segments
+    /// acknowledge independent things in opposite directions — and narrower
+    /// here than in FIN-WAIT-1: reaching FIN-WAIT-2 means this side's FIN was
+    /// acknowledged, which required `emitFinIfFullyFlushed()` to have seen an
+    /// empty `outboundBuffer`, so no window-reopening flush can precede the
+    /// ACK. Only a fast retransmit can.
     private func receiveWhileFinWait2(_ segment: TCPHeader, payload: [UInt8]) {
         // This side's FIN is already acknowledged, but data sent *before* it
         // may not be (the peer's ACK of the FIN is cumulative and therefore

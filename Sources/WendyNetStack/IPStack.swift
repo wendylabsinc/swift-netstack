@@ -343,10 +343,27 @@ public actor IPStack {
     /// what makes each `next()` below return without ever actually
     /// suspending, and therefore what keeps this drain from blocking on a
     /// stream that has no way to say "nothing more right now".
+    ///
+    /// The watermark is advanced to `emitted` *before* the first `next()`,
+    /// not after the loop. `IPStack` is a public actor and every `await` here
+    /// gives up its isolation — including `next()`, which goes through
+    /// `withUnsafeContinuation` and so is a real suspension point even when a
+    /// value is already buffered. Two concurrent entry points on the same
+    /// connection (say `receive(_:)` and `sendTCP(_:on:)`) can therefore
+    /// interleave inside this loop; if both observed the same stale
+    /// watermark, both would reserve the same elements, one would consume the
+    /// other's, and the loser would suspend on a `next()` that nothing is
+    /// going to satisfy — a hang, in a method the pre-stream
+    /// `drainPendingOutbound()` made atomic with a single synchronous array
+    /// swap. Reserving the range up front cannot prevent two racing callers
+    /// from splitting a batch between them, but it does bound the damage to
+    /// that mis-attribution: no caller ever waits for an element another one
+    /// already took.
     private func drainOutbound(from connection: TCPConnection, on key: FourTuple) async -> [TCPOutboundSegment] {
         let emitted = await connection.outboundSegmentsEmitted
         let alreadyDrained = drainedOutboundCounts[key] ?? 0
         guard emitted > alreadyDrained else { return [] }
+        drainedOutboundCounts[key] = emitted
 
         var iterator = connection.outboundPackets.makeAsyncIterator()
         var segments: [TCPOutboundSegment] = []
@@ -354,7 +371,6 @@ public actor IPStack {
             guard let next = await iterator.next() else { break }
             segments.append(next)
         }
-        drainedOutboundCounts[key] = alreadyDrained + segments.count
         return segments
     }
 

@@ -8,8 +8,9 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
 
         #expect(await connection.state == .synReceived)
         #expect(response.count == 1)
@@ -22,8 +23,9 @@ import Testing
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+        await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
@@ -39,11 +41,13 @@ import Testing
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the first SYN-ACK
+        await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
 
-        await connection.receive(syn, payload: [])  // retransmitted SYN
-        let secondResponse = await collectExactly(1, from: connection.outboundPackets)
+        let secondResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])  // retransmitted SYN
+        }
 
         #expect(await connection.state == .synReceived)
         #expect(secondResponse.count == 1)
@@ -64,13 +68,15 @@ import Testing
         let syn = await client.openActively(localPort: 50_000, remotePort: 80)
         #expect(syn.window == 65535)
 
-        await server.receive(syn, payload: [])
-        let synAck = await collectExactly(1, from: server.outboundPackets)
+        let synAck = await outboundSegments(from: server) {
+            await server.receive(syn, payload: [])
+        }
         #expect(synAck.count == 1)
         #expect(synAck[0].header.window == 65535)
 
-        await client.receive(synAck[0].header, payload: [])
-        let finalAck = await collectExactly(1, from: client.outboundPackets)
+        let finalAck = await outboundSegments(from: client) {
+            await client.receive(synAck[0].header, payload: [])
+        }
         #expect(finalAck.count == 1)
         #expect(finalAck[0].header.window == 65535)
     }
@@ -86,11 +92,15 @@ import Testing
         let server = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await server.receive(syn, payload: [])
+        await outboundSegments(from: server) {
+            await server.receive(syn, payload: [])
+        }
         var finalAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         finalAck.flags = [.ack]
         finalAck.window = 4096
-        await server.receive(finalAck, payload: [])
+        await outboundSegments(from: server) {
+            await server.receive(finalAck, payload: [])
+        }
         #expect(await server.debugEffectiveReceiverWindow == 4096)
 
         // Active side (SYN-SENT): learned from the SYN-ACK.
@@ -99,7 +109,9 @@ import Testing
         var synAck = TCPHeader(sourcePort: 80, destinationPort: 50_000, sequenceNumber: .init(7000), acknowledgmentNumber: .init(2001))
         synAck.flags = [.syn, .ack]
         synAck.window = 4096
-        await client.receive(synAck, payload: [])
+        await outboundSegments(from: client) {
+            await client.receive(synAck, payload: [])
+        }
         #expect(await client.debugEffectiveReceiverWindow == 4096)
     }
 
@@ -107,13 +119,15 @@ import Testing
         let connection = TCPConnection(localISS: .init(1000))
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+        await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
 
         var badAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(9999))
         badAck.flags = [.ack]
-        await connection.receive(badAck, payload: [])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(badAck, payload: [])
+        }
 
         #expect(response.contains { $0.header.flags.contains(.rst) })
     }

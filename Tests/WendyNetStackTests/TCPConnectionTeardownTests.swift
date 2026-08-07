@@ -8,15 +8,18 @@ import Testing
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
         syn.options.windowScale = 3  // peer offers shift 3
-        await connection.receive(syn, payload: [])
-        let synAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let synAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
         #expect(synAckResponse.count == 1)
         // Our own offered shift is echoed in the SYN-ACK -- not the peer's.
         #expect(synAckResponse[0].header.options.windowScale == 2)
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
-        await connection.receive(ack, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         // Peer advertises a raw wire window of 100. Since both sides
         // offered window scaling, the negotiated shift (the peer's offered
@@ -25,7 +28,9 @@ import Testing
         var windowUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(600), acknowledgmentNumber: .init(1001))
         windowUpdate.flags = [.ack]
         windowUpdate.window = 100
-        await connection.receive(windowUpdate, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(windowUpdate, payload: [])
+        }
 
         #expect(await connection.debugEffectiveReceiverWindow == 800)
     }
@@ -36,18 +41,24 @@ import Testing
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
         syn.options.windowScale = 5  // the peer offers, we don't
-        await connection.receive(syn, payload: [])
-        let synAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let synAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAckResponse.count == 1)
         #expect(synAckResponse[0].header.options.windowScale == nil)
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
-        await connection.receive(ack, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         var windowUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(600), acknowledgmentNumber: .init(1001))
         windowUpdate.flags = [.ack]
         windowUpdate.window = 100
-        await connection.receive(windowUpdate, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(windowUpdate, payload: [])
+        }
 
         // Unscaled: negotiation requires *both* sides to have offered it.
         #expect(await connection.debugEffectiveReceiverWindow == 100)
@@ -58,20 +69,26 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]  // no windowScale option from the peer
-        await connection.receive(syn, payload: [])
-        let synAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let synAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAckResponse.count == 1)
         // Even though we're configured to offer it, we withhold it here
         // since the peer's SYN never offered it either.
         #expect(synAckResponse[0].header.options.windowScale == nil)
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
-        await connection.receive(ack, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         var windowUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(600), acknowledgmentNumber: .init(1001))
         windowUpdate.flags = [.ack]
         windowUpdate.window = 100
-        await connection.receive(windowUpdate, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(windowUpdate, payload: [])
+        }
 
         #expect(await connection.debugEffectiveReceiverWindow == 100)
     }
@@ -82,28 +99,36 @@ import Testing
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
         syn.options.timestamp = (value: 5000, echoReply: 0)
-        await connection.receive(syn, payload: [])
-        let synAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let synAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAckResponse.count == 1)
         #expect(synAckResponse[0].header.options.timestamp?.echoReply == 5000)
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
         ack.options.timestamp = (value: 5001, echoReply: synAckResponse[0].header.options.timestamp?.value ?? 0)
-        await connection.receive(ack, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         var data1 = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data1.flags = [.ack]
         data1.options.timestamp = (value: 5002, echoReply: 0)
-        await connection.receive(data1, payload: [0x01])
-        let response1 = await collectExactly(1, from: connection.outboundPackets)
+        let response1 = await outboundSegments(from: connection) {
+            await connection.receive(data1, payload: [0x01])
+        }
+        #expect(response1.count == 1)
         #expect(response1[0].header.options.timestamp?.echoReply == 5002)
         let firstValue = response1[0].header.options.timestamp?.value
 
         var data2 = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1001))
         data2.flags = [.ack]
         data2.options.timestamp = (value: 5003, echoReply: 0)
-        await connection.receive(data2, payload: [0x02])
-        let response2 = await collectExactly(1, from: connection.outboundPackets)
+        let response2 = await outboundSegments(from: connection) {
+            await connection.receive(data2, payload: [0x02])
+        }
+        #expect(response2.count == 1)
         #expect(response2[0].header.options.timestamp?.echoReply == 5003)
         let secondValue = response2[0].header.options.timestamp?.value
 
@@ -116,18 +141,24 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]  // no timestamp option from the peer
-        await connection.receive(syn, payload: [])
-        let synAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let synAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAckResponse.count == 1)
         #expect(synAckResponse[0].header.options.timestamp == nil)
 
         var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         ack.flags = [.ack]
-        await connection.receive(ack, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ack, payload: [])
+        }
 
         var data = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         data.flags = [.ack]
-        await connection.receive(data, payload: [0x01])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(data, payload: [0x01])
+        }
+        #expect(response.count == 1)
         #expect(response[0].header.options.timestamp == nil)
     }
 }
@@ -138,15 +169,17 @@ import Testing
 
         var fin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         fin.flags = [.fin, .ack]
-        await connection.receive(fin, payload: [])
-        let finAckResponse = await collectExactly(1, from: connection.outboundPackets)
+        let finAckResponse = await outboundSegments(from: connection) {
+            await connection.receive(fin, payload: [])
+        }
         #expect(await connection.state == .closeWait)
         #expect(finAckResponse.count == 1)
         #expect(finAckResponse[0].header.flags.contains(.ack))
         #expect(finAckResponse[0].header.acknowledgmentNumber == TCPSequenceNumber(502))
 
-        await connection.close()
-        let ourFin = await collectExactly(1, from: connection.outboundPackets)
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
         #expect(await connection.state == .lastAck)
         #expect(ourFin.count == 1)
         #expect(ourFin[0].header.flags.contains(.fin))
@@ -154,28 +187,34 @@ import Testing
 
         var finalAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1002))
         finalAck.flags = [.ack]
-        await connection.receive(finalAck, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(finalAck, payload: [])
+        }
         #expect(await connection.state == .closed)
     }
 
     @Test func `active close: local close() moves through fin-wait-1/fin-wait-2/time-wait to closed once the timer expires`() async throws {
         let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
 
-        await connection.close()
-        let ourFin = await collectExactly(1, from: connection.outboundPackets)
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
         #expect(await connection.state == .finWait1)
         #expect(ourFin.count == 1)
         #expect(ourFin[0].header.sequenceNumber == TCPSequenceNumber(1001))
 
         var ackOfFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         ackOfFin.flags = [.ack]
-        await connection.receive(ackOfFin, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ackOfFin, payload: [])
+        }
         #expect(await connection.state == .finWait2)
 
         var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         peerFin.flags = [.fin, .ack]
-        await connection.receive(peerFin, payload: [])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(peerFin, payload: [])
+        }
         #expect(await connection.state == .timeWait)
         #expect(response.count == 1)
         #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(502))
@@ -189,15 +228,19 @@ import Testing
         #expect(await connection.state == .timeWait)
 
         // Cumulative 1.1s, past the 1s configured TIME-WAIT duration.
-        await connection.advanceTime(by: .milliseconds(600))
+        await outboundSegments(from: connection) {
+            await connection.advanceTime(by: .milliseconds(600))
+        }
         #expect(await connection.state == .closed)
     }
 
     @Test func `simultaneous close: both sides send FIN from fin-wait-1, moving through closing to time-wait`() async throws {
         let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
 
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
         #expect(await connection.state == .finWait1)
 
         // The peer's FIN arrives, but its ACK number doesn't yet cover our
@@ -205,15 +248,18 @@ import Testing
         // FIN yet, the defining feature of a simultaneous close.
         var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         peerFin.flags = [.fin, .ack]
-        await connection.receive(peerFin, payload: [])
-        let response = await collectExactly(1, from: connection.outboundPackets)
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(peerFin, payload: [])
+        }
         #expect(await connection.state == .closing)
         #expect(response.count == 1)
         #expect(response[0].header.acknowledgmentNumber == TCPSequenceNumber(502))
 
         var ackOfOurFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1002))
         ackOfOurFin.flags = [.ack]
-        await connection.receive(ackOfOurFin, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ackOfOurFin, payload: [])
+        }
         #expect(await connection.state == .timeWait)
     }
 
@@ -225,13 +271,18 @@ import Testing
         // "simultaneous close" test above guards against an implementation
         // that only handles the ACK and FIN arriving in separate segments.
         let connection = try await establishedConnection(timeWaitDuration: .seconds(1))
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
         #expect(await connection.state == .finWait1)
 
         var combined = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         combined.flags = [.fin, .ack]
-        await connection.receive(combined, payload: [])
+        let response = await outboundSegments(from: connection) {
+            await connection.receive(combined, payload: [])
+        }
+        #expect(response.count == 1)  // our ACK of the peer's FIN
         #expect(await connection.state == .timeWait)
     }
 
@@ -243,18 +294,25 @@ import Testing
         // cover our FIN" check, exactly the ordering Task 9 had to learn the
         // hard way for SND.WL1/SND.WL2.
         let connection = try await establishedConnection()
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
         #expect(await connection.state == .finWait1)
 
         var bogusAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(50_000))
         bogusAck.flags = [.ack]
-        await connection.receive(bogusAck, payload: [])
+        let onBogusAck = await outboundSegments(from: connection) {
+            await connection.receive(bogusAck, payload: [])
+        }
+        #expect(onBogusAck.isEmpty)
         #expect(await connection.state == .finWait1)  // unchanged
 
         var realAck = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         realAck.flags = [.ack]
-        await connection.receive(realAck, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(realAck, payload: [])
+        }
         #expect(await connection.state == .finWait2)  // the legitimate ack still works afterward
     }
 
@@ -271,10 +329,13 @@ import Testing
         var smallWindow = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         smallWindow.flags = [.ack]
         smallWindow.window = 10
-        await connection.receive(smallWindow, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(smallWindow, payload: [])
+        }
 
-        await connection.write(Array(0..<20).map { UInt8($0) })
-        let written = await collectExactly(1, from: connection.outboundPackets)
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<20).map { UInt8($0) })
+        }
         #expect(written.count == 1)
         #expect(written[0].payload == Array(0..<10).map { UInt8($0) })
 
@@ -288,9 +349,10 @@ import Testing
         var ackAndReopen = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1011))
         ackAndReopen.flags = [.ack]
         ackAndReopen.window = 65535
-        await connection.receive(ackAndReopen, payload: [])
+        let released = await outboundSegments(from: connection) {
+            await connection.receive(ackAndReopen, payload: [])
+        }
 
-        let released = await collectExactly(2, from: connection.outboundPackets)
         #expect(released.count == 2)
         #expect(released[0].header.sequenceNumber == TCPSequenceNumber(1011))
         #expect(released[0].payload == Array(10..<20).map { UInt8($0) })  // not one byte dropped
@@ -309,15 +371,21 @@ import Testing
         var smallWindow = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         smallWindow.flags = [.ack]
         smallWindow.window = 10
-        await connection.receive(smallWindow, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(smallWindow, payload: [])
+        }
 
-        await connection.write(Array(0..<20).map { UInt8($0) })
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the one chunk the window admits
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<20).map { UInt8($0) })
+        }
+        #expect(written.count == 1)  // only the one chunk the window admits
 
         var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         peerFin.flags = [.fin, .ack]
-        await connection.receive(peerFin, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our ACK of the peer's FIN
+        let onPeerFin = await outboundSegments(from: connection) {
+            await connection.receive(peerFin, payload: [])
+        }
+        #expect(onPeerFin.count == 1)  // our ACK of the peer's FIN
         #expect(await connection.state == .closeWait)
 
         let immediate = await outboundSegments(from: connection) {
@@ -329,9 +397,10 @@ import Testing
         var ackAndReopen = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1011))
         ackAndReopen.flags = [.ack]
         ackAndReopen.window = 65535
-        await connection.receive(ackAndReopen, payload: [])
+        let released = await outboundSegments(from: connection) {
+            await connection.receive(ackAndReopen, payload: [])
+        }
 
-        let released = await collectExactly(2, from: connection.outboundPackets)
         #expect(released.count == 2)
         #expect(released[0].payload == Array(10..<20).map { UInt8($0) })
         #expect(released[1].header.flags.contains(.fin))
@@ -345,13 +414,15 @@ import Testing
         // flight -- a single dropped FIN wedged the connection forever.
         let connection = try await establishedConnection()
 
-        await connection.close()
-        let fin = await collectExactly(1, from: connection.outboundPackets)
+        let fin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
         #expect(fin.count == 1)
         #expect(await connection.state == .finWait1)
 
-        await connection.advanceTime(by: .seconds(2))
-        let retransmitted = await collectExactly(1, from: connection.outboundPackets)
+        let retransmitted = await outboundSegments(from: connection) {
+            await connection.advanceTime(by: .seconds(2))
+        }
         #expect(retransmitted.count == 1)
         #expect(retransmitted[0].header.flags.contains(.fin))
         #expect(retransmitted[0].header.sequenceNumber == TCPSequenceNumber(1001))
@@ -364,18 +435,23 @@ import Testing
         // stayed queued -- and `advanceTime` happily retransmitted it on
         // every RTO, from FIN-WAIT-2, TIME-WAIT and CLOSED alike.
         let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
-        await connection.write(Array(0..<10).map { UInt8($0) })
-        let written = await collectExactly(1, from: connection.outboundPackets)
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<10).map { UInt8($0) })
+        }
         #expect(written.count == 1)
 
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
         #expect(await connection.state == .finWait1)
 
         var ackOfEverything = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1012))
         ackOfEverything.flags = [.ack]
         ackOfEverything.window = 65535
-        await connection.receive(ackOfEverything, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ackOfEverything, payload: [])
+        }
         #expect(await connection.state == .finWait2)
 
         let afterTimeout = await outboundSegments(from: connection) {
@@ -386,10 +462,14 @@ import Testing
 
     @Test func `entering time-wait discards outstanding send state and advanceTime stays silent through closed`() async throws {
         let connection = try await establishedConnection(senderMaximumSegmentSize: 10, timeWaitDuration: .seconds(1))
-        await connection.write(Array(0..<10).map { UInt8($0) })
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the data segment
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<10).map { UInt8($0) })
+        }
+        #expect(written.count == 1)
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
 
         // A single segment that both acknowledges everything this side sent
         // (data + FIN) and carries the peer's own FIN: FIN-WAIT-1 straight
@@ -397,8 +477,10 @@ import Testing
         var combined = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1012))
         combined.flags = [.fin, .ack]
         combined.window = 65535
-        await connection.receive(combined, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our ACK of the peer's FIN
+        let onCombined = await outboundSegments(from: connection) {
+            await connection.receive(combined, payload: [])
+        }
+        #expect(onCombined.count == 1)  // our ACK of the peer's FIN
         #expect(await connection.state == .timeWait)
 
         let duringTimeWait = await outboundSegments(from: connection) {
@@ -406,7 +488,9 @@ import Testing
         }
         #expect(duringTimeWait.isEmpty)
 
-        await connection.advanceTime(by: .milliseconds(600))
+        await outboundSegments(from: connection) {
+            await connection.advanceTime(by: .milliseconds(600))
+        }
         #expect(await connection.state == .closed)
         let afterClosed = await outboundSegments(from: connection) {
             await connection.advanceTime(by: .seconds(60))
@@ -416,8 +500,9 @@ import Testing
 
     @Test func `an inbound RST while established immediately closes the connection and discards outstanding send state`() async throws {
         let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
-        await connection.write(Array(0..<10).map { UInt8($0) })
-        let written = await collectExactly(1, from: connection.outboundPackets)
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<10).map { UInt8($0) })
+        }
         #expect(written.count == 1)  // now outstanding, tracked for retransmission
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
@@ -441,12 +526,16 @@ import Testing
 
         var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
         outOfOrder.flags = [.ack]
-        await connection.receive(outOfOrder, payload: [0xAA, 0xBB])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the duplicate ACK
+        let duplicateAck = await outboundSegments(from: connection) {
+            await connection.receive(outOfOrder, payload: [0xAA, 0xBB])
+        }
+        #expect(duplicateAck.count == 1)
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         rst.flags = [.rst]
-        await connection.receive(rst, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(rst, payload: [])
+        }
         #expect(await connection.state == .closed)
 
         let read = await connection.read()
@@ -455,13 +544,17 @@ import Testing
 
     @Test func `an inbound RST while fin-wait-1 immediately closes the connection`() async throws {
         let connection = try await establishedConnection()
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
         #expect(await connection.state == .finWait1)
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         rst.flags = [.rst]
-        await connection.receive(rst, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(rst, payload: [])
+        }
         #expect(await connection.state == .closed)
     }
 
@@ -470,34 +563,46 @@ import Testing
 
         var fin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         fin.flags = [.fin, .ack]
-        await connection.receive(fin, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our ACK of the peer's FIN
+        let finAck = await outboundSegments(from: connection) {
+            await connection.receive(fin, payload: [])
+        }
+        #expect(finAck.count == 1)
         #expect(await connection.state == .closeWait)
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1001))
         rst.flags = [.rst]
-        await connection.receive(rst, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(rst, payload: [])
+        }
         #expect(await connection.state == .closed)
     }
 
     @Test func `an inbound RST while time-wait closes immediately without waiting out the timer`() async throws {
         let connection = try await establishedConnection(timeWaitDuration: .seconds(240))
-        await connection.close()
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our own FIN
+        let ourFin = await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        #expect(ourFin.count == 1)
 
         var ackOfFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         ackOfFin.flags = [.ack]
-        await connection.receive(ackOfFin, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(ackOfFin, payload: [])
+        }
 
         var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
         peerFin.flags = [.fin, .ack]
-        await connection.receive(peerFin, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // our ACK of the peer's FIN
+        let onPeerFin = await outboundSegments(from: connection) {
+            await connection.receive(peerFin, payload: [])
+        }
+        #expect(onPeerFin.count == 1)  // our ACK of the peer's FIN
         #expect(await connection.state == .timeWait)
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(502), acknowledgmentNumber: .init(1002))
         rst.flags = [.rst]
-        await connection.receive(rst, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(rst, payload: [])
+        }
         #expect(await connection.state == .closed)
     }
 
@@ -518,8 +623,10 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+        let synAck = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAck.count == 1)
         #expect(await connection.state == .synReceived)
 
         // RFC 793 §3.9's sequence check now runs before the RST bit is
@@ -551,8 +658,9 @@ import Testing
         // accepted normally, exactly as if this were a brand-new connection.
         var newSyn = TCPHeader(sourcePort: 6000, destinationPort: 80, sequenceNumber: .init(2000), acknowledgmentNumber: .init(0))
         newSyn.flags = [.syn]
-        await connection.receive(newSyn, payload: [])
-        let response2 = await collectExactly(1, from: connection.outboundPackets)
+        let response2 = await outboundSegments(from: connection) {
+            await connection.receive(newSyn, payload: [])
+        }
         #expect(await connection.state == .synReceived)
         #expect(response2.count == 1)
         #expect(response2[0].header.acknowledgmentNumber == TCPSequenceNumber(2001))
@@ -571,8 +679,10 @@ import Testing
 
         var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         syn.flags = [.syn]
-        await connection.receive(syn, payload: [])
-        _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+        let firstSynAck = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(firstSynAck.count == 1)
         #expect(await connection.state == .synReceived)
 
         var disguisedReset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500_000), acknowledgmentNumber: .init(0))
@@ -588,8 +698,9 @@ import Testing
         // re-answered with the byte-for-byte identical SYN-ACK.
         var retransmittedSyn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         retransmittedSyn.flags = [.syn]
-        await connection.receive(retransmittedSyn, payload: [])
-        let synAck = await collectExactly(1, from: connection.outboundPackets)
+        let synAck = await outboundSegments(from: connection) {
+            await connection.receive(retransmittedSyn, payload: [])
+        }
         #expect(synAck.count == 1)
         #expect(synAck[0].header.flags == [.syn, .ack])
         #expect(synAck[0].header.acknowledgmentNumber == TCPSequenceNumber(501))
@@ -599,7 +710,9 @@ import Testing
         // sequence-validates such a segment rather than ignoring it.
         var inWindowReset = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(999), acknowledgmentNumber: .init(0))
         inWindowReset.flags = [.syn, .rst]
-        await connection.receive(inWindowReset, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(inWindowReset, payload: [])
+        }
         #expect(await connection.state == .listen)
     }
 
@@ -616,14 +729,18 @@ import Testing
         var firstSyn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
         firstSyn.flags = [.syn]
         firstSyn.options.timestamp = (value: 90_000, echoReply: 0)
-        await connection.receive(firstSyn, payload: [])
-        let firstSynAck = await collectExactly(1, from: connection.outboundPackets)
+        let firstSynAck = await outboundSegments(from: connection) {
+            await connection.receive(firstSyn, payload: [])
+        }
+        #expect(firstSynAck.count == 1)
         #expect(firstSynAck[0].header.options.timestamp?.value == 0)  // this side's TSval clock starts at 0
         #expect(firstSynAck[0].header.options.timestamp?.echoReply == 90_000)
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(0))
         rst.flags = [.rst]
-        await connection.receive(rst, payload: [])
+        await outboundSegments(from: connection) {
+            await connection.receive(rst, payload: [])
+        }
         #expect(await connection.state == .listen)
 
         // Everything a brand-new `TCPConnection` would have.
@@ -635,20 +752,21 @@ import Testing
         var secondSyn = TCPHeader(sourcePort: 6000, destinationPort: 80, sequenceNumber: .init(2000), acknowledgmentNumber: .init(0))
         secondSyn.flags = [.syn]
         secondSyn.options.timestamp = (value: 12, echoReply: 0)
-        await connection.receive(secondSyn, payload: [])
-        let secondSynAck = await collectExactly(1, from: connection.outboundPackets)
+        let secondSynAck = await outboundSegments(from: connection) {
+            await connection.receive(secondSyn, payload: [])
+        }
+        #expect(secondSynAck.count == 1)
         #expect(secondSynAck[0].header.options.timestamp?.value == 0)
         #expect(secondSynAck[0].header.options.timestamp?.echoReply == 12)
     }
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an
-/// established connection as their starting point, consuming the one segment
-/// (the SYN-ACK) that handshake puts on `outboundPackets` so each test starts
-/// with an empty stream. Mirrors
-/// `TCPConnectionRetransmissionTests.swift`'s private helper of the same
-/// name/shape, duplicated here (rather than shared) since each test file's
-/// helper is `private` to that file.
+/// established connection as their starting point, consuming everything that
+/// handshake puts on `outboundPackets` so each test starts with an empty
+/// stream. Mirrors `TCPConnectionRetransmissionTests.swift`'s private helper
+/// of the same name/shape, duplicated here (rather than shared) since each
+/// test file's helper is `private` to that file.
 private func establishedConnection(
     senderMaximumSegmentSize: Int = 536,
     timeWaitDuration: Duration = .seconds(240)
@@ -660,14 +778,17 @@ private func establishedConnection(
     )
     var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
     syn.flags = [.syn]
-    await connection.receive(syn, payload: [])
-    _ = await collectExactly(1, from: connection.outboundPackets)  // the SYN-ACK
+    await outboundSegments(from: connection) {
+        await connection.receive(syn, payload: [])
+    }
     var ack = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
     ack.flags = [.ack]
     // A real peer always advertises a receive window in its final
     // handshake ACK; this connection now records it (RFC 793 §3.9's
     // SYN-RECEIVED rule) instead of assuming UInt16.max.
     ack.window = 65535
-    await connection.receive(ack, payload: [])  // completes the handshake; emits nothing
+    await outboundSegments(from: connection) {
+        await connection.receive(ack, payload: [])
+    }
     return connection
 }
