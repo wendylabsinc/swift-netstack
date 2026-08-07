@@ -214,6 +214,51 @@ import Testing
         let secondSegment = retransmitted.first { $0.header.sequenceNumber == TCPSequenceNumber(1011) }
         #expect(secondSegment?.payload == Array(10..<20).map { UInt8($0) })
     }
+
+    @Test func `an out-of-range ack does not poison window-update state, and a later legitimate update still applies`() async {
+        // SMSS=100 keeps cwnd (initial 4*SMSS=400) comfortably above every
+        // receiverWindow value used below, so receiverWindow -- not cwnd --
+        // is what's actually being exercised throughout.
+        let connection = try! await establishedConnection(senderMaximumSegmentSize: 100)
+
+        // A malformed/adversarial ACK: SEG.ACK (999999) is nowhere near
+        // SND.NXT (1001, nothing sent yet), and SEG.SEQ (99999) is far ahead
+        // of any real sequence number this connection will ever see. If the
+        // freshness check ran before validating that SEG.ACK is actually in
+        // range, this segment's SEG.SEQ (99999) would satisfy the freshness
+        // check against any realistic prior SND.WL1 (the peer's ISN, 500),
+        // permanently "poisoning" SND.WL1/SND.WL2 -- no future legitimate
+        // segment's real, much smaller, gradually-advancing SEG.SEQ could
+        // ever win the freshness check again.
+        var malformed = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(99999), acknowledgmentNumber: .init(999_999))
+        malformed.flags = [.ack]
+        malformed.window = 1
+        _ = await connection.receive(malformed, payload: [])
+
+        // The malformed segment's tiny window (1) must not have taken
+        // effect at all: a moderate write right after should still go out
+        // in full, not get capped to 1.
+        let firstWrite = await connection.write(Array(repeating: 0xFF, count: 50))
+        let firstWriteBytes = firstWrite.reduce(0) { $0 + $1.payload.count }
+        #expect(firstWriteBytes == 50)
+
+        // A genuinely fresh, legitimate window update now arrives (SEG.SEQ
+        // = 700, in range, and comfortably greater than the connection's
+        // real SND.WL1 baseline of 500). If the malformed segment above had
+        // poisoned SND.WL1 to 99999, this would fail the freshness check
+        // and receiverWindow would stay wrong forever.
+        var freshUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(700), acknowledgmentNumber: .init(1001))
+        freshUpdate.flags = [.ack]
+        freshUpdate.window = 300
+        _ = await connection.receive(freshUpdate, payload: [])
+
+        // 50 bytes are already in flight from `firstWrite`, so of a large
+        // write request, only 300 - 50 = 250 more bytes should fit under
+        // the newly-applied 300-byte window.
+        let secondWrite = await connection.write(Array(repeating: 0xFF, count: 1000))
+        let secondWriteBytes = secondWrite.reduce(0) { $0 + $1.payload.count }
+        #expect(secondWriteBytes == 250)
+    }
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an

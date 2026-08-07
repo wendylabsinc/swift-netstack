@@ -423,22 +423,50 @@ public actor TCPConnection {
         }
 
         if segment.flags.contains(.ack) {
-            // RFC 793 §3.9's window-update rule: only accept this segment's
-            // window as the new `receiverWindow` if it's at least as fresh as
-            // whatever last updated it (`SND.WL1 < SEG.SEQ`, or the
-            // `SND.WL2 <= SEG.ACK` tie-break when `SEG.SEQ == SND.WL1`).
-            // Without this check, a reordered/delayed segment carrying a
-            // smaller window could clobber a more recent update and
-            // incorrectly throttle `write()`/`flushOutboundBuffer()` based on
-            // stale information. Comparisons go through `TCPSequenceNumber`'s
-            // operators (never raw `UInt32`) so this stays correct across
-            // sequence-number wraparound.
-            if segment.sequenceNumber > sendWindowUpdateSequence
-                || (segment.sequenceNumber == sendWindowUpdateSequence && segment.acknowledgmentNumber >= sendWindowUpdateAck)
+            // RFC 793 §3.9's window-update rule is scoped to segments whose
+            // SEG.ACK is actually in this side's valid range, "SND.UNA <
+            // SEG.ACK <= SND.NXT" — this stack additionally treats
+            // SEG.ACK == SND.UNA (a duplicate ACK) as in-range too, matching
+            // `processInboundAcknowledgment`'s own duplicate-ACK handling
+            // just below, which treats that case as legitimate rather than
+            // out-of-range.
+            //
+            // This range check MUST run before (and gate) the freshness
+            // check below, not after calling `processInboundAcknowledgment`
+            // — an out-of-range SEG.ACK (e.g. a corrupted/adversarial
+            // segment whose SEG.ACK is nowhere near SND.NXT) would otherwise
+            // still get to compare its SEG.SEQ against `sendWindowUpdateSequence`
+            // and, since that SEG.SEQ is essentially arbitrary, very likely
+            // "win" the freshness check and overwrite
+            // `sendWindowUpdateSequence`/`sendWindowUpdateAck` with equally
+            // out-of-range values — permanently poisoning them, since a real
+            // segment's gradually-advancing SEG.SEQ would then almost never
+            // exceed that bogus value again.
+            // `processInboundAcknowledgment`'s later rejection of the same
+            // out-of-range ACK (for retransmission-queue purposes) happens
+            // too late to undo that: the poisoning above would already have
+            // committed.
+            if let una = sendUnacknowledged, let nxt = sendNext,
+                segment.acknowledgmentNumber >= una, segment.acknowledgmentNumber <= nxt
             {
-                receiverWindow = Int(segment.window)
-                sendWindowUpdateSequence = segment.sequenceNumber
-                sendWindowUpdateAck = segment.acknowledgmentNumber
+                // RFC 793 §3.9's window-update freshness rule: only accept
+                // this segment's window as the new `receiverWindow` if it's
+                // at least as fresh as whatever last updated it (`SND.WL1 <
+                // SEG.SEQ`, or the `SND.WL2 <= SEG.ACK` tie-break when
+                // `SEG.SEQ == SND.WL1`). Without this check, a
+                // reordered/delayed segment carrying a smaller window could
+                // clobber a more recent update and incorrectly throttle
+                // `write()`/`flushOutboundBuffer()` based on stale
+                // information. Comparisons go through `TCPSequenceNumber`'s
+                // operators (never raw `UInt32`) so this stays correct
+                // across sequence-number wraparound.
+                if segment.sequenceNumber > sendWindowUpdateSequence
+                    || (segment.sequenceNumber == sendWindowUpdateSequence && segment.acknowledgmentNumber >= sendWindowUpdateAck)
+                {
+                    receiverWindow = Int(segment.window)
+                    sendWindowUpdateSequence = segment.sequenceNumber
+                    sendWindowUpdateAck = segment.acknowledgmentNumber
+                }
             }
             processInboundAcknowledgment(segment, payload: payload)
         }
