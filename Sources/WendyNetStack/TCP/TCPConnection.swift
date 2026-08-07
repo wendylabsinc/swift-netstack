@@ -22,6 +22,16 @@ public actor TCPConnection {
     /// RFC 793 §3.2's connection states.
     public enum State: Equatable, Sendable {
         case listen
+        /// RFC 793 §3.4: this side has sent its own SYN (via the
+        /// `#if DEBUG`-only `openActively(...)` test seam below) and is
+        /// waiting for the peer's SYN-ACK. Reachable only through active
+        /// open — every other state in this file is reached via the
+        /// passive-open path this stack's public API models (see the
+        /// file-level doc comment) — so it exists purely to let
+        /// `WendyNetStackTests`' loopback integration test (Task 12) drive a
+        /// second, real `TCPConnection` as the "client" half of a fully
+        /// wired handshake.
+        case synSent
         case synReceived
         case established
         case finWait1
@@ -346,6 +356,21 @@ public actor TCPConnection {
                 // "close to CLOSED" behavior every other synchronized state
                 // gets below.
                 returnToListen()
+            case .synSent:
+                // RFC 793 §3.9 (SEGMENT ARRIVES, SYN-SENT, RST bit set): "If
+                // the ACK was acceptable then signal the user 'error:
+                // connection reset', ... and go to the CLOSED state" — i.e.
+                // abort directly to CLOSED, same as every other synchronized
+                // state below. This is deliberately NOT the `.synReceived`
+                // "return to LISTEN" carve-out above: that rule is specific
+                // to a passively-opened connection giving up and going back
+                // to listening for the next SYN, which has no analog for an
+                // active opener (there is no "listen" to return to). This
+                // is the one active-open state this file models, so it gets
+                // its own explicit case here rather than silently falling
+                // into `default` below (which would behave identically, but
+                // leaves the RFC citation undocumented at the call site).
+                resetConnection()
             default:
                 // ESTABLISHED/FIN-WAIT-1/FIN-WAIT-2/CLOSE-WAIT/CLOSING/
                 // LAST-ACK/TIME-WAIT: RFC 793 §3.9's general rule for "in the
@@ -367,6 +392,8 @@ public actor TCPConnection {
         switch state {
         case .listen:
             return receiveWhileListening(segment)
+        case .synSent:
+            return receiveWhileSynSent(segment)
         case .synReceived:
             return receiveWhileSynReceived(segment)
         case .established:
@@ -550,6 +577,61 @@ public actor TCPConnection {
 
         state = .synReceived
         return [synAckResponse(to: segment)]
+    }
+
+    /// RFC 793 §3.4, SYN-SENT: this side's own SYN was already sent (via the
+    /// `#if DEBUG`-only `openActively(...)` test seam below), and the only
+    /// segment this state is waiting for is the peer's SYN-ACK — one whose
+    /// acknowledgment number correctly acknowledges the SYN we sent
+    /// (`localISS + 1`, exactly the bound `receiveWhileSynReceived` checks
+    /// for its own final ACK, mirrored here for the opposite side of the
+    /// same handshake).
+    ///
+    /// RFC 7323 §1.3/§3.2 window-scale/timestamps negotiation is decided
+    /// here from the peer's SYN-ACK, symmetric to how `receiveWhileListening`
+    /// decides it from the peer's original SYN — in both cases, "does the
+    /// *other* side's just-arrived segment carry the option, AND did *this*
+    /// side itself offer it" is the same two-sided test, just evaluated from
+    /// the opposite role.
+    ///
+    /// Deliberately narrow, matching this task's scope: a bare SYN with no
+    /// ACK arriving here (RFC 793 §3.9's simultaneous-open case) is not
+    /// handled — no test in this task exercises it, and this stack's public
+    /// surface never offers active-open at all outside of this test seam,
+    /// so building untested simultaneous-open handling now would be exactly
+    /// the kind of speculative, unverified code path prior tasks in this
+    /// file were warned against. Any segment that isn't a
+    /// correctly-acknowledging SYN-ACK is simply ignored (no response, no
+    /// state change).
+    private func receiveWhileSynSent(_ segment: TCPHeader) -> [TCPHeader] {
+        guard segment.flags.contains(.syn), segment.flags.contains(.ack) else { return [] }
+        guard segment.acknowledgmentNumber == localISS + 1 else { return [] }
+
+        remoteISN = segment.sequenceNumber
+
+        let remoteOfferedWindowScale = segment.options.windowScale.map { min($0, 14) }
+        negotiatedWindowScale = (localWindowScaleShift != nil && remoteOfferedWindowScale != nil) ? remoteOfferedWindowScale : nil
+        timestampsNegotiated = offersTimestamps && segment.options.timestamp != nil
+
+        state = .established
+        // Same RCV.NXT/SND.UNA/SND.NXT/SND.WL1/SND.WL2 initialization as
+        // `receiveWhileSynReceived`'s handshake completion — this is the
+        // same handshake, just observed from the opposite side.
+        receiveNext = segment.sequenceNumber + 1
+        sendUnacknowledged = localISS + 1
+        sendNext = localISS + 1
+        sendWindowUpdateSequence = segment.sequenceNumber
+        sendWindowUpdateAck = TCPSequenceNumber(0)
+
+        var ack = TCPHeader(
+            sourcePort: localPort,
+            destinationPort: remotePort,
+            sequenceNumber: sendNext ?? (localISS + 1),
+            acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
+        )
+        ack.flags = [.ack]
+        ack.options.timestamp = timestampOptionIfNegotiated()
+        return [ack]
     }
 
     /// RFC 793 §3.4/§3.5 while `.synReceived`:
@@ -904,9 +986,37 @@ public actor TCPConnection {
             acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
         )
         header.flags = [.fin, .ack]
+        header.window = Self.advertisedWindow
         header.options.timestamp = timestampOptionIfNegotiated()
         return header
     }
+
+    /// The window this side actually advertises (RFC 793 §3.7's SEG.WND
+    /// field) on every outbound ACK/data/FIN segment this file builds
+    /// (`dataSegment`, `ackResponse`, `finSegment`). This connection has no
+    /// notion of a bounded receive buffer that could ever need to throttle
+    /// the peer -- `readQueue`/`outOfOrderSegments` both grow unbounded --
+    /// so it always advertises the largest unscaled value representable,
+    /// mirroring `receiverWindow`'s own "deliberately generous" initial
+    /// assumption about what the *peer* can accept before any real value
+    /// has been observed from them.
+    ///
+    /// This used to be left unset (defaulting to `TCPHeader`'s `0`) on
+    /// every one of those three methods' output -- harmless for Tasks 7-10's
+    /// unit tests, every one of which builds and inspects a `TCPConnection`'s
+    /// output directly rather than feeding it into a second, real
+    /// `TCPConnection`, so nothing ever *consumed* that `0` as a real
+    /// flow-control signal. Task 12's loopback integration test is the
+    /// first place two real `TCPConnection`s are ever wired directly to
+    /// each other, and it surfaced the resulting bug immediately: the
+    /// moment a real peer processed one of these segments as an
+    /// established-state ACK, RFC 793 §3.9's window-update rule
+    /// (`receiveWhileEstablished`) clamped that peer's own `receiverWindow`
+    /// straight to `0` -- appearing to have "no room" for anything -- and
+    /// permanently blocked it from ever sending another byte, since every
+    /// later ACK's `SND.WL1`/`SND.WL2` freshness check would keep accepting
+    /// that same `0` as the latest word on the matter.
+    private static let advertisedWindow: UInt16 = .max
 
     /// Enters `.timeWait`, arming the 2·MSL (or test-configured) timer that
     /// `advanceTime(by:)` counts down.
@@ -1197,6 +1307,7 @@ public actor TCPConnection {
             acknowledgmentNumber: receiveNext ?? TCPSequenceNumber(0)
         )
         header.flags = [.ack]
+        header.window = Self.advertisedWindow
         header.options.timestamp = timestampOptionIfNegotiated()
         return TCPOutboundSegment(header: header, payload: bytes)
     }
@@ -1261,6 +1372,7 @@ public actor TCPConnection {
             acknowledgmentNumber: ack
         )
         response.flags = [.ack]
+        response.window = Self.advertisedWindow
         if !outOfOrderSegments.isEmpty {
             response.options.selectiveAcks = outOfOrderSegments.map { entry in
                 (entry.sequence, entry.sequence + Int32(entry.bytes.count))
@@ -1301,6 +1413,60 @@ public actor TCPConnection {
     }
 
     #if DEBUG
+    /// Test-only active-open helper (RFC 793 §3.4). This stack's public API
+    /// only ever models passive opens — terminating inbound connections
+    /// (see the file-level doc comment and the design doc's explicit
+    /// out-of-scope note on an "outbound-client stack role") — so this is
+    /// deliberately not `public`, and compiled only into debug builds,
+    /// reachable only via `@testable import` from this module's own test
+    /// target, exactly like `debugCurrentRTO`/`debugEffectiveReceiverWindow`
+    /// below.
+    ///
+    /// Its sole purpose is Task 12's loopback integration test: without a
+    /// real second `TCPConnection` able to actually *initiate* a handshake,
+    /// there is no way to exercise the real `receive(_:payload:)` code on
+    /// both sides of a connection with real generated segments — a
+    /// connection stuck in `.listen` fed the *other* side's real SYN-ACK
+    /// would misinterpret its SYN flag as a fresh inbound connection
+    /// attempt, per `receiveWhileListening`, rather than completing an
+    /// active-open handshake.
+    ///
+    /// Sets `localPort`/`remotePort` (learned, for a passive open, from the
+    /// peer's SYN in `receiveWhileListening`; there is no peer segment to
+    /// learn them from here, so the caller supplies them directly), moves
+    /// `state` to `.synSent`, and returns the initial SYN — mirroring
+    /// `synAckResponse(to:)`'s style for how a control segment gets built,
+    /// including offering this side's own Window Scale/Timestamps options
+    /// exactly as `receiveWhileListening` learns them from an inbound SYN.
+    ///
+    /// Note the Timestamps option here is built directly (`nextTimestampValue`
+    /// echoing back `0`) rather than via `timestampOptionIfNegotiated()`:
+    /// that helper is gated on `timestampsNegotiated`, which is only decided
+    /// once the peer's SYN-ACK arrives (`receiveWhileSynSent`) — this SYN is
+    /// sent *before* that, so using the helper here would always yield `nil`
+    /// even when `offersTimestamps` is `true`.
+    func openActively(localPort: UInt16, remotePort: UInt16) -> TCPHeader {
+        self.localPort = localPort
+        self.remotePort = remotePort
+        state = .synSent
+
+        var syn = TCPHeader(
+            sourcePort: localPort,
+            destinationPort: remotePort,
+            sequenceNumber: localISS,
+            acknowledgmentNumber: TCPSequenceNumber(0)
+        )
+        syn.flags = [.syn]
+        if localWindowScaleShift != nil {
+            syn.options.windowScale = localWindowScaleShift
+        }
+        if offersTimestamps {
+            syn.options.timestamp = (value: nextTimestampValue, echoReply: 0)
+            nextTimestampValue &+= 1
+        }
+        return syn
+    }
+
     /// Test-only seam exposing the internal RTO estimate, so tests can
     /// verify Karn's algorithm (see `OutstandingSegment.wasRetransmitted`'s
     /// doc comment): that an ACK covering a retransmitted segment never

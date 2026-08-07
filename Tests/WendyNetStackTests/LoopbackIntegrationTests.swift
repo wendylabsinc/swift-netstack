@@ -1,0 +1,305 @@
+import Testing
+@testable import WendyNetStack
+
+/// Task 12's "true gate" (per this plan's own self-review): wires two real
+/// `TCPConnection` instances directly to each other -- no shortcuts, no
+/// mocked segment exchange -- and pushes megabytes of data through them,
+/// first over a clean "wire" and then under simulated packet loss,
+/// reordering, and duplication. Individual unit tests (Tasks 1-11) proving
+/// each piece works in isolation says nothing about whether the composed
+/// state machine actually delivers a correct byte stream end to end; this
+/// file is what actually proves that.
+@Suite struct `loopback integration` {
+    @Test func `transfers several megabytes of data correctly over a clean loopback`() async throws {
+        let payload = (0..<(2 * 1024 * 1024)).map { UInt8($0 % 256) }  // 2MB, deterministic pattern
+        let received = try await runLoopback(faultMode: .none, payload: payload)
+        #expect(received == payload)
+    }
+
+    @Test func `drops every Nth packet -- retransmission still delivers every byte correctly`() async throws {
+        let payload = (0..<(512 * 1024)).map { UInt8($0 % 256) }
+        // With the default 536-byte SMSS, 512KB is ~977 segments, so
+        // dropping every 137th one (a number deliberately not a divisor of
+        // the SMSS-chunking pattern) causes several genuinely-independent
+        // losses spread across the transfer -- exercising both fast
+        // retransmit (3 duplicate ACKs) and, if a loss happens too close to
+        // the end of the window to get 3 dup ACKs behind it, the RTO path
+        // (driven by `runLoopback`'s stall-detection fallback below).
+        let received = try await runLoopback(faultMode: .dropEveryNth(137), payload: payload)
+        #expect(received == payload)
+    }
+
+    @Test func `reorders an adjacent pair of packets -- out-of-order buffering still delivers everything in order`() async throws {
+        let payload = (0..<(256 * 1024)).map { UInt8($0 % 256) }
+        // Segments 50 and 51 (of ~478 total) arrive swapped: the receiver
+        // must buffer #51 out-of-order, then fold it in once #50 (the
+        // gap-filler) arrives right after.
+        let received = try await runLoopback(faultMode: .reorderPair(at: 50), payload: payload)
+        #expect(received == payload)
+    }
+
+    @Test func `duplicates a packet -- the receiver does not double-deliver those bytes`() async throws {
+        let payload = (0..<(256 * 1024)).map { UInt8($0 % 256) }
+        let received = try await runLoopback(faultMode: .duplicate(at: 50), payload: payload)
+        #expect(received == payload)
+    }
+}
+
+/// Drives a full clean-network loopback transfer of `payload` from a freshly
+/// `connectedPair()` client to server, subject to `faultMode` on the
+/// client -> server (data-carrying) direction, and returns everything the
+/// server actually read.
+///
+/// The pump loop below detects a genuine stall (nothing currently in flight
+/// in either direction, and no new bytes were read) and responds by
+/// advancing the client's clock past the RFC 6298 §2.1 1-second RTO floor,
+/// so a loss that fast-retransmit's 3-duplicate-ACK trigger didn't happen to
+/// catch (e.g. one near the end of the current window) still eventually
+/// recovers via the retransmission timer, exactly as a real stack would.
+///
+/// A hard iteration cap turns a genuine stack/harness bug that stops all
+/// forward progress into a clear test failure instead of an indefinite hang.
+private func runLoopback(faultMode: LoopbackHarness.FaultMode, payload: [UInt8]) async throws -> [UInt8] {
+    let (client, server) = try await connectedPair()
+    let harness = LoopbackHarness(client: client, server: server, faultMode: faultMode)
+
+    let initialSegments = await client.write(payload)
+    await harness.seedInitialClientSegments(initialSegments)
+
+    var received: [UInt8] = []
+    var consecutiveStalls = 0
+    var iterations = 0
+    while received.count < payload.count {
+        iterations += 1
+        guard iterations < 200_000 else {
+            throw LoopbackStalledError(receivedSoFar: received.count, expected: payload.count)
+        }
+
+        if let chunk = await harness.pumpAndRead(), !chunk.isEmpty {
+            received.append(contentsOf: chunk)
+            consecutiveStalls = 0
+            continue
+        }
+
+        consecutiveStalls += 1
+        if consecutiveStalls > 3 {
+            let stillInFlight = await harness.hasSegmentsInFlight()
+            if !stillInFlight {
+                // Nothing left in either direction's queue and nothing new
+                // was read: the only thing that can still make progress is
+                // the client's retransmission timer. 2 seconds is
+                // comfortably past RFC 6298 §2.1's 1-second RTO floor (and
+                // well past whatever RTO has backed off to since, per RFC
+                // 6298 §5.5's exponential backoff).
+                await harness.advanceClientTime(by: .seconds(2))
+            }
+            consecutiveStalls = 0
+        }
+    }
+    return received
+}
+
+/// Drives a `TCPConnection` pair through a real active-open/passive-open
+/// three-way handshake (RFC 793 §3.4), using the `#if DEBUG`-only
+/// `openActively(...)` test seam on the client side -- see that method's
+/// doc comment in `TCPConnection.swift` for why this exists at all rather
+/// than driving the handshake by feeding a real SYN-ACK into a connection
+/// still sitting in `.listen`, which would misinterpret it as a fresh
+/// inbound connection attempt.
+///
+/// Deliberately doesn't pass `localWindowScaleShift`/`offersTimestamps` to
+/// either side: those were exhaustively proven correct against the passive
+/// (server) side in Task 10, and this task's job is proving correct byte-
+/// stream delivery and fault recovery, not re-proving option negotiation on
+/// a code path (active-open) Task 10 never touched.
+private func connectedPair() async throws -> (client: TCPConnection, server: TCPConnection) {
+    let client = TCPConnection(localISS: TCPSequenceNumber(1_000))
+    let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000))
+
+    let syn = await client.openActively(localPort: 50_000, remotePort: 80)
+    let synAckResponses = await server.receive(syn, payload: [])
+    guard let synAck = synAckResponses.first else {
+        throw LoopbackHandshakeError(step: "server did not respond to the client's SYN with a SYN-ACK")
+    }
+
+    let finalAcks = await client.receive(synAck, payload: [])
+    guard let finalAck = finalAcks.first else {
+        throw LoopbackHandshakeError(step: "client did not respond to the server's SYN-ACK with a final ACK")
+    }
+    _ = await server.receive(finalAck, payload: [])
+
+    guard await client.state == .established, await server.state == .established else {
+        throw LoopbackHandshakeError(step: "handshake did not leave both sides established")
+    }
+    return (client, server)
+}
+
+private struct LoopbackHandshakeError: Error, CustomStringConvertible {
+    let step: String
+    var description: String { "loopback handshake setup failed: \(step)" }
+}
+
+private struct LoopbackStalledError: Error, CustomStringConvertible {
+    let receivedSoFar: Int
+    let expected: Int
+    var description: String {
+        "loopback pump stalled after delivering \(receivedSoFar)/\(expected) bytes with nothing left in flight or pending retransmission"
+    }
+}
+
+/// Owns the two undelivered-segment queues between a `connectedPair()`'s
+/// `client` and `server`, and applies `faultMode` to the client -> server
+/// (data-carrying) direction only -- the direction actually carrying the
+/// payload under test in every test in this file. ACK traffic flowing the
+/// other way is never faulted; that's not what any of these tests are
+/// about, and faulting it too would just add undertested surface area to
+/// this harness itself.
+///
+/// Modeled as an actor (rather than a plain struct threaded through the test
+/// function) so that its state -- the pending-segment queues, the
+/// fault-injection counters -- has a single, safely-synchronized owner, the
+/// same reasoning `TCPConnection` itself documents for why it's an actor.
+private actor LoopbackHarness {
+    /// How the client -> server direction's wire misbehaves. `at`/`n` values
+    /// are all 1-indexed against the count of client -> server *data*
+    /// segments actually sent (across `seedInitialClientSegments`,
+    /// `pumpAndRead`'s own drain step, and `advanceClientTime`'s
+    /// retransmissions combined) -- i.e. every real "send attempt" the
+    /// client makes, counted in the order it makes them.
+    enum FaultMode: Sendable {
+        case none
+        /// Drops every `n`th data segment sent.
+        case dropEveryNth(Int)
+        /// Swaps the delivery order of the segments sent at 1-indexed
+        /// positions `at` and `at + 1`.
+        case reorderPair(at: Int)
+        /// Delivers the segment sent at 1-indexed position `at` twice.
+        case duplicate(at: Int)
+    }
+
+    private let client: TCPConnection
+    private let server: TCPConnection
+    private let faultMode: FaultMode
+
+    /// Pending segments not yet delivered to their destination, in send
+    /// order. `clientToServer` carries real payload; `serverToClient` is
+    /// always bare ACKs in this file's tests (the server never calls
+    /// `write()`), but is modeled as the same type for symmetry with how a
+    /// real bidirectional link would work.
+    private var clientToServer: [TCPOutboundSegment] = []
+    private var serverToClient: [TCPOutboundSegment] = []
+
+    /// Running count of every client -> server data-segment send attempt
+    /// (fresh sends and retransmissions alike), the basis for `faultMode`'s
+    /// 1-indexed positions.
+    private var sendAttemptCount = 0
+    /// The segment held back by `.reorderPair`, awaiting the one right
+    /// after it so the two can be emitted swapped.
+    private var heldForReorder: TCPOutboundSegment?
+
+    init(client: TCPConnection, server: TCPConnection, faultMode: FaultMode) {
+        self.client = client
+        self.server = server
+        self.faultMode = faultMode
+    }
+
+    /// Seeds the very first batch of client -> server segments: `write()`'s
+    /// own return value, which -- unlike every later flush -- isn't
+    /// available via `drainPendingOutbound()`. Subject to the same fault
+    /// injection as every other client send.
+    func seedInitialClientSegments(_ segments: [TCPOutboundSegment]) {
+        for segment in segments {
+            clientToServer.append(contentsOf: applyFault(segment))
+        }
+    }
+
+    /// Advances the client's clock (the test-driving hook for its
+    /// retransmission timer), enqueuing whatever it retransmits as a result
+    /// -- itself subject to `faultMode`, exactly like any other send
+    /// attempt.
+    func advanceClientTime(by duration: Duration) async {
+        let retransmissions = await client.advanceTime(by: duration)
+        for segment in retransmissions {
+            clientToServer.append(contentsOf: applyFault(segment))
+        }
+    }
+
+    /// Whether either direction's queue currently holds an undelivered
+    /// segment. Used by `runLoopback`'s stall detector to decide whether
+    /// "nothing new was read" means "the network hasn't finished carrying
+    /// what's already in flight" (keep pumping) or "genuinely nothing left
+    /// to do but wait for a timer" (advance the clock).
+    func hasSegmentsInFlight() -> Bool {
+        !clientToServer.isEmpty || !serverToClient.isEmpty
+    }
+
+    /// One pump round: drains whatever the client has newly generated since
+    /// the last call (buffered data a freshly reopened window now admits, or
+    /// a fast-retransmit triggered by duplicate ACKs -- both surfaced via
+    /// `drainPendingOutbound()`, subject to fault injection), delivers
+    /// everything currently queued in both directions to its destination,
+    /// and returns whatever new bytes the server has for `read()`.
+    ///
+    /// Delivering a segment to its destination can itself generate more
+    /// traffic in the *other* direction (an ACK, or -- for the client,
+    /// following an ACK that frees window space -- more data); each such
+    /// response is folded into the appropriate queue so a single call
+    /// fully settles everything reachable in one round, without the caller
+    /// needing to know how many hops that took.
+    func pumpAndRead() async -> [UInt8]? {
+        let newFromClient = await client.drainPendingOutbound()
+        for segment in newFromClient {
+            clientToServer.append(contentsOf: applyFault(segment))
+        }
+
+        while !clientToServer.isEmpty {
+            let segment = clientToServer.removeFirst()
+            let acks = await server.receive(segment.header, payload: segment.payload)
+            serverToClient.append(contentsOf: acks.map { TCPOutboundSegment(header: $0, payload: []) })
+        }
+
+        // The server never calls `write()` in this file's tests, so this is
+        // always empty in practice -- drained anyway for symmetry with the
+        // client side, so this harness stays correct if a future test in
+        // this file ever does have the server send real data.
+        let newFromServer = await server.drainPendingOutbound()
+        serverToClient.append(contentsOf: newFromServer)
+
+        while !serverToClient.isEmpty {
+            let segment = serverToClient.removeFirst()
+            let responses = await client.receive(segment.header, payload: segment.payload)
+            clientToServer.append(contentsOf: responses.map { TCPOutboundSegment(header: $0, payload: []) })
+        }
+
+        return await server.read()
+    }
+
+    /// Applies `faultMode` to one client -> server send attempt, returning
+    /// what should actually be enqueued for delivery: the segment
+    /// unmodified (no fault due this time), nothing (dropped), the segment
+    /// twice (duplicated), or -- for a reorder pair -- nothing now and the
+    /// held-back previous segment appended after this one.
+    private func applyFault(_ segment: TCPOutboundSegment) -> [TCPOutboundSegment] {
+        sendAttemptCount += 1
+        let index = sendAttemptCount
+
+        switch faultMode {
+        case .none:
+            return [segment]
+        case .dropEveryNth(let n):
+            return index % n == 0 ? [] : [segment]
+        case .reorderPair(let at):
+            if index == at {
+                heldForReorder = segment
+                return []
+            }
+            if index == at + 1, let held = heldForReorder {
+                heldForReorder = nil
+                return [segment, held]
+            }
+            return [segment]
+        case .duplicate(let at):
+            return index == at ? [segment, segment] : [segment]
+        }
+    }
+}
