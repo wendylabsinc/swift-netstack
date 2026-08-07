@@ -222,18 +222,33 @@ import Testing
         let connection = try await establishedConnection(senderMaximumSegmentSize: 100)
 
         // A malformed/adversarial ACK: SEG.ACK (999999) is nowhere near
-        // SND.NXT (1001, nothing sent yet), and SEG.SEQ (99999) is far ahead
-        // of any real sequence number this connection will ever see. If the
-        // freshness check ran before validating that SEG.ACK is actually in
-        // range, this segment's SEG.SEQ (99999) would satisfy the freshness
-        // check against any realistic prior SND.WL1 (the peer's ISN, 500),
-        // permanently "poisoning" SND.WL1/SND.WL2 -- no future legitimate
-        // segment's real, much smaller, gradually-advancing SEG.SEQ could
-        // ever win the freshness check again.
-        var malformed = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(99999), acknowledgmentNumber: .init(999_999))
+        // SND.NXT (1001, nothing sent yet). If the freshness check ran before
+        // validating that SEG.ACK is actually in range, this segment's SEG.SEQ
+        // would satisfy the freshness check against the connection's SND.WL1
+        // baseline (501, the final handshake ACK's SEG.SEQ), permanently
+        // "poisoning" SND.WL1/SND.WL2 -- no future legitimate segment's real,
+        // much smaller, gradually-advancing SEG.SEQ could ever win the
+        // freshness check again.
+        //
+        // SEG.SEQ is deliberately 1500, not something wild: RCV.NXT is 501 and
+        // RCV.WND is 65535, so 1500 sits inside the acceptable receive window
+        // and therefore survives RFC 793 §3.9's *sequence* check -- while
+        // still being ahead of SND.WL1, which is what makes it a poisoning
+        // candidate. That is essential to this test's purpose. An
+        // out-of-window SEG.SEQ would be rejected by the acceptability check
+        // in `receive(_:payload:)` and never reach the SEG.ACK range guard
+        // being tested here at all, so the test would keep passing while
+        // exercising nothing.
+        var malformed = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(1500), acknowledgmentNumber: .init(999_999))
         malformed.flags = [.ack]
         malformed.window = 1
-        _ = await connection.receive(malformed, payload: [])
+        let malformedResponse = await connection.receive(malformed, payload: [])
+        // Proof it got past the acceptability gate: an *unacceptable* segment
+        // is answered with a bare ACK at RCV.NXT (see
+        // `TCPSegmentAcceptabilityTests`), whereas an acceptable, payload-free
+        // one draws no reply. Empty means this segment really did reach
+        // `processInboundAcknowledgment`'s `SEG.ACK <= SND.NXT` guard.
+        #expect(malformedResponse.isEmpty)
 
         // The malformed segment's tiny window (1) must not have taken
         // effect at all: a moderate write right after should still go out
@@ -244,8 +259,8 @@ import Testing
 
         // A genuinely fresh, legitimate window update now arrives (SEG.SEQ
         // = 700, in range, and comfortably greater than the connection's
-        // real SND.WL1 baseline of 500). If the malformed segment above had
-        // poisoned SND.WL1 to 99999, this would fail the freshness check
+        // real SND.WL1 baseline of 501). If the malformed segment above had
+        // poisoned SND.WL1 to 1500, this would fail the freshness check
         // and receiverWindow would stay wrong forever.
         var freshUpdate = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(700), acknowledgmentNumber: .init(1001))
         freshUpdate.flags = [.ack]
