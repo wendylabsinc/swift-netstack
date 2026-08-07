@@ -1305,8 +1305,29 @@ public actor TCPConnection {
     /// connection returns it to `.listen`, ready for a new SYN — see
     /// `receive(_:payload:)`'s RST-handling comment for why this differs
     /// from every other synchronized state's "RST -> CLOSED".
+    ///
+    /// The connection that comes out of this must be indistinguishable from
+    /// a freshly constructed one: the next SYN is a *different peer's*
+    /// connection attempt, and none of the previous peer's state has any
+    /// bearing on it. That includes the per-connection estimators
+    /// (`congestionController`, `retransmissionTimer`) and negotiated/observed
+    /// values (`receiverWindow`, the two timestamp clocks) as much as the
+    /// sequence numbers and buffers — otherwise a connection RST'd after
+    /// congestion collapse comes back to LISTEN with `cwnd = 1·SMSS`, a
+    /// halved `ssthresh` and a backed-off RTO, and applies all of it to the
+    /// next peer.
+    ///
+    /// (`negotiatedWindowScale`, `timestampsNegotiated` and SND.WL1/SND.WL2
+    /// are deliberately *not* reset here: every one of them is recomputed
+    /// unconditionally from the next SYN in `receiveWhileListening` /
+    /// `receiveWhileSynReceived` before anything reads it.)
     private func returnToListen() {
         state = .listen
+        congestionController = TCPCongestionController(senderMaximumSegmentSize: senderMaximumSegmentSize)
+        retransmissionTimer = TCPRetransmissionTimer()
+        receiverWindow = Int(UInt16.max)
+        mostRecentPeerTimestampValue = 0
+        nextTimestampValue = 0
         remoteISN = nil
         receiveNext = nil
         sendUnacknowledged = nil

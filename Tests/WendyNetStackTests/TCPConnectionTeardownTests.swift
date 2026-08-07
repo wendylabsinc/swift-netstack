@@ -496,6 +496,42 @@ import Testing
         #expect(response2.count == 1)
         #expect(response2[0].acknowledgmentNumber == TCPSequenceNumber(2001))
     }
+
+    @Test func `returning to listen leaves no state carried over from the aborted peer's attempt`() async {
+        // `returnToListen()` cleared sequence numbers, ports and buffers but
+        // left `congestionController`, `retransmissionTimer`,
+        // `receiverWindow`, `mostRecentPeerTimestampValue` and
+        // `nextTimestampValue` untouched -- so a connection RST'd mid-attempt
+        // came back to LISTEN carrying the previous peer's congestion state,
+        // backed-off RTO and timestamp clock, and applied all of it to a
+        // completely different peer's brand-new connection.
+        let connection = TCPConnection(localISS: .init(1000), offersTimestamps: true)
+
+        var firstSyn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
+        firstSyn.flags = [.syn]
+        firstSyn.options.timestamp = (value: 90_000, echoReply: 0)
+        let firstSynAck = await connection.receive(firstSyn, payload: [])
+        #expect(firstSynAck[0].options.timestamp?.value == 0)  // this side's TSval clock starts at 0
+        #expect(firstSynAck[0].options.timestamp?.echoReply == 90_000)
+
+        var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(0))
+        rst.flags = [.rst]
+        _ = await connection.receive(rst, payload: [])
+        #expect(await connection.state == .listen)
+
+        // Everything a brand-new `TCPConnection` would have.
+        #expect(await connection.debugCurrentRTO == .seconds(1))  // RFC 6298 §2.1's pre-measurement value
+        #expect(await connection.debugEffectiveReceiverWindow == Int(UInt16.max))
+
+        // A different peer's connection attempt starts from a fresh TSval
+        // clock, not one advanced by the aborted attempt above.
+        var secondSyn = TCPHeader(sourcePort: 6000, destinationPort: 80, sequenceNumber: .init(2000), acknowledgmentNumber: .init(0))
+        secondSyn.flags = [.syn]
+        secondSyn.options.timestamp = (value: 12, echoReply: 0)
+        let secondSynAck = await connection.receive(secondSyn, payload: [])
+        #expect(secondSynAck[0].options.timestamp?.value == 0)
+        #expect(secondSynAck[0].options.timestamp?.echoReply == 12)
+    }
 }
 
 /// Drives a `TCPConnection` through a full handshake for tests that need an
