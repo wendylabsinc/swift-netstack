@@ -50,6 +50,47 @@ func outboundSegments(
     return await collectExactly(after - before, from: connection.outboundPackets)
 }
 
+/// `outboundSegments(from:whileRunning:)`'s receive-side twin: runs `action`
+/// and returns exactly the chunks `connection` put on `inbound` while it ran.
+///
+/// Same construction, same guarantees, same precondition (the stream must be
+/// drained when this is called), for the same reasons — see that function's
+/// doc comment. It reads `inboundChunksEmitted` rather than
+/// `outboundSegmentsEmitted` because the two streams are independent: a
+/// segment can produce an outbound ACK and no inbound chunk (a duplicate
+/// retransmission), an inbound chunk and no outbound segment (never, today,
+/// since every data segment is ACKed — but nothing in the state machine ties
+/// them), or one of each.
+///
+/// One difference worth stating explicitly: `inbound` *is* finished, at EOF
+/// (the peer's FIN) and on an inbound RST, where `outboundPackets` never is.
+/// That makes the counter delta a lower bound rather than an exact count in
+/// exactly one situation — a `finish()` racing with elements this delta
+/// covers — which cannot happen here, because both the yield and the finish
+/// happen synchronously inside the same actor call `action` awaits.
+/// `collectExactly` stops early on `nil` anyway, so a finished stream can
+/// never turn this into a hang.
+@discardableResult
+func inboundChunks(
+    from connection: TCPConnection,
+    whileRunning action: () async -> Void
+) async -> [[UInt8]] {
+    let before = await connection.inboundChunksEmitted
+    await action()
+    let after = await connection.inboundChunksEmitted
+    return await collectExactly(after - before, from: connection.inbound)
+}
+
+/// `inboundChunks(from:whileRunning:)` flattened to a single byte array, for
+/// the many assertions that care about the delivered byte *stream* and not
+/// about where one chunk ended and the next began.
+func inboundBytes(
+    from connection: TCPConnection,
+    whileRunning action: () async -> Void
+) async -> [UInt8] {
+    await inboundChunks(from: connection, whileRunning: action).flatMap { $0 }
+}
+
 /// Drains exactly `count` elements from an `AsyncStream`, for callers that
 /// know precisely how many elements are already buffered. Each `next()` call
 /// here returns immediately without real suspension as long as the producer

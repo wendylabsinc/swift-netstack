@@ -533,13 +533,17 @@ import Testing
 
         var rst = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         rst.flags = [.rst]
+        var delivered: [[UInt8]] = []
         await outboundSegments(from: connection) {
-            await connection.receive(rst, payload: [])
+            delivered = await inboundChunks(from: connection) {
+                await connection.receive(rst, payload: [])
+            }
         }
         #expect(await connection.state == .closed)
 
-        let read = await connection.read()
-        #expect(read == nil)
+        // The buffered out-of-order bytes are discarded, not flushed out
+        // ahead of the reset's end-of-stream: an abort delivers nothing.
+        #expect(delivered.isEmpty)
     }
 
     @Test func `an inbound RST while fin-wait-1 immediately closes the connection`() async throws {

@@ -72,7 +72,8 @@ import Testing
                 throw LoopbackStalledError(receivedSoFar: received.count, expected: payload.count)
             }
 
-            if let chunk = await harness.pumpAndRead(), !chunk.isEmpty {
+            let chunk = await harness.pumpAndRead()
+        if !chunk.isEmpty {
                 received.append(contentsOf: chunk)
                 continue
             }
@@ -133,7 +134,8 @@ private func runLoopback(faultMode: LoopbackHarness.FaultMode, payload: [UInt8])
             throw LoopbackStalledError(receivedSoFar: received.count, expected: payload.count)
         }
 
-        if let chunk = await harness.pumpAndRead(), !chunk.isEmpty {
+        let chunk = await harness.pumpAndRead()
+        if !chunk.isEmpty {
             received.append(contentsOf: chunk)
             consecutiveStalls = 0
             continue
@@ -299,6 +301,36 @@ private actor LoopbackHarness {
     private func primeDrainWatermarks() async {
         clientDrained = await client.outboundSegmentsEmitted
         serverDrained = await server.outboundSegmentsEmitted
+        serverInboundDrained = await server.inboundChunksEmitted
+    }
+
+    /// `serverDrained`'s receive-side counterpart: how many chunks of
+    /// `server.inbound` have already been taken. Same watermark discipline,
+    /// against `inboundChunksEmitted` instead of `outboundSegmentsEmitted`.
+    private var serverInboundDrained = 0
+
+    /// Everything the server application has newly received since the last
+    /// call, flattened back into a single byte run.
+    ///
+    /// Never asks `inbound` for more chunks than the connection's own counter
+    /// says it produced, so this can't suspend waiting on bytes that don't
+    /// exist — the same reason `drainServer()` is written the way it is. It
+    /// also can't be wedged by end-of-stream: once the server consumes the
+    /// client's FIN, `inbound` finishes and the counter stops moving, so the
+    /// guard below short-circuits and no `next()` is ever attempted on the
+    /// finished stream.
+    private func drainServerInbound() async -> [UInt8] {
+        let emitted = await server.inboundChunksEmitted
+        let alreadyDrained = serverInboundDrained
+        guard emitted > alreadyDrained else { return [] }
+        serverInboundDrained = emitted
+        var iterator = server.inbound.makeAsyncIterator()
+        var bytes: [UInt8] = []
+        for _ in 0..<(emitted - alreadyDrained) {
+            guard let next = await iterator.next() else { break }
+            bytes.append(contentsOf: next)
+        }
+        return bytes
     }
 
     /// Everything `client` has put on its outbound stream since the last
@@ -420,8 +452,13 @@ private actor LoopbackHarness {
     /// a fast-retransmit triggered by duplicate ACKs -- both now arriving on
     /// `outboundPackets` like everything else, subject to fault injection),
     /// delivers everything currently queued in both directions to its
-    /// destination, and returns whatever new bytes the server has for
-    /// `read()`.
+    /// destination, and returns whatever new bytes the server application
+    /// received on `inbound` as a result.
+    ///
+    /// Non-optional, unlike the `read() -> [UInt8]?` this used to call: an
+    /// empty array now says exactly what that `nil` did ("no new bytes this
+    /// round"), and end-of-stream is no longer conflated with it -- the
+    /// callers below detect the close through `server.state` instead.
     ///
     /// Delivering a segment to its destination can itself generate more
     /// traffic in the *other* direction (an ACK, or -- for the client,
@@ -429,7 +466,7 @@ private actor LoopbackHarness {
     /// response is folded into the appropriate queue so a single call
     /// fully settles everything reachable in one round, without the caller
     /// needing to know how many hops that took.
-    func pumpAndRead() async -> [UInt8]? {
+    func pumpAndRead() async -> [UInt8] {
         enqueueFromClient(await drainClient())
 
         while !clientToServer.isEmpty {
@@ -448,7 +485,7 @@ private actor LoopbackHarness {
             enqueueFromClient(await drainClient())
         }
 
-        return await server.read()
+        return await drainServerInbound()
     }
 
     /// Applies `faultMode` to one client -> server send attempt, returning

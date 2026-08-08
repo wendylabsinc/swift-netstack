@@ -229,7 +229,7 @@ private actor CallRecorder<Value: Sendable> {
         // validation needs the pseudo-header's source/destination addresses,
         // which aren't part of the TCP bytes. `IPStack` is the layer that
         // has them, so it's the layer that has to check: without this, a
-        // corrupted segment is delivered into `readQueue` as valid stream
+        // corrupted segment is delivered onto `TCPConnection.inbound` as valid stream
         // bytes, and a bit flip in a SEQ field is enough to trip RFC 793
         // §3.9's acceptability test on an otherwise healthy connection.
         let stack = IPStack()

@@ -70,10 +70,13 @@ import Testing
         // next in-order segment is delivered normally.
         var inOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1001))
         inOrder.flags = [.ack]
+        var delivered: [UInt8] = []
         await outboundSegments(from: connection) {
-            await connection.receive(inOrder, payload: [0x01, 0x02])
+            delivered = await inboundBytes(from: connection) {
+                await connection.receive(inOrder, payload: [0x01, 0x02])
+            }
         }
-        #expect(await connection.read() == [0x01, 0x02])
+        #expect(delivered == [0x01, 0x02])
     }
 
     @Test func `a segment ending exactly at the receive window's edge is still acceptable`() async throws {

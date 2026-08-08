@@ -20,6 +20,13 @@
 /// `drainPendingOutbound()` was never wired in and every byte of application
 /// data was stranded inside the connection forever.
 ///
+/// The receive direction is modeled the same way, by `inbound`: every in-order
+/// byte the peer sends arrives there as a chunk, and — unlike `outboundPackets`
+/// — that stream *ends*, at the peer's FIN or at an inbound RST. That gives a
+/// consumer both halves of what a byte stream needs and the non-blocking
+/// `read() -> [UInt8]?` it replaced could not express: something to await, and
+/// a real EOF distinguishable from "nothing right now".
+///
 /// Task 7 implemented the passive-open 3-way handshake: `.listen` →
 /// `.synReceived` → `.established`. Task 8 added in-`.established` data
 /// transfer, Task 9 added retransmission/congestion/SACK, and Task 10 (this
@@ -87,9 +94,19 @@ public actor TCPConnection {
     /// segments at a time.
     private var outOfOrderSegments: [(sequence: TCPSequenceNumber, bytes: [UInt8])] = []
 
-    /// In-order bytes that have been delivered from the wire but not yet
-    /// handed to the application via `read()`.
-    private var readQueue: [UInt8] = []
+    /// In-order bytes reassembled from the wire during the *current*
+    /// `receive(_:payload:)` call, staged here until `flushInbound()` hands
+    /// them to `inbound` as one contiguous chunk.
+    ///
+    /// Purely a within-one-call accumulator, never a queue the application
+    /// drains: it is always empty by the time `receive(_:payload:)` returns.
+    /// Staging exists so that a segment which fills a gap — releasing both its
+    /// own payload and everything `mergeContiguousOutOfOrderSegments()` can
+    /// now merge behind it — arrives at the consumer as a single contiguous
+    /// run rather than as an arbitrary sequence of chunk boundaries that
+    /// reflect nothing but the order the peer's retransmissions happened to
+    /// land in.
+    private var pendingInboundBytes: [UInt8] = []
 
     /// This connection's local and remote ports, learned from the inbound
     /// SYN (RFC 793 §3.4) and needed to build outbound *data* segments
@@ -300,6 +317,51 @@ public actor TCPConnection {
     /// `IPStack`'s own restructuring (Task 15), not part of this type's API.
     private(set) var outboundSegmentsEmitted = 0
 
+    /// Every in-order byte the peer sends, in stream order, as contiguous
+    /// chunks — the receive-side mirror of `outboundPackets`, and this type's
+    /// entire application-facing read API.
+    ///
+    /// Unlike `outboundPackets`, this stream **is** finished, at exactly the
+    /// two points where the peer can never send another byte on this
+    /// connection:
+    ///
+    /// - the peer's FIN is consumed (ESTABLISHED -> CLOSE-WAIT, and the
+    ///   FIN-WAIT-1/FIN-WAIT-2 edges into CLOSING/TIME-WAIT) — a graceful
+    ///   half-close, RFC 793 §3.5;
+    /// - `resetConnection()` runs (an inbound RST in any synchronized state,
+    ///   RFC 793 §3.9) — an abrupt abort.
+    ///
+    /// That termination is the whole point of modeling this as a stream: a
+    /// consumer bridging these bytes onward (the Mesh VPN's `CloudTunnel.relay`
+    /// `readFlow`) needs to *await* data and needs a real EOF, neither of which
+    /// the non-blocking `read() -> [UInt8]?` this replaced could express — its
+    /// `nil` meant "nothing right now", indistinguishable from "nothing ever
+    /// again".
+    ///
+    /// Deliberately *not* finished by `returnToListen()`: that path (a RST
+    /// while `.synReceived`, on a passively-opened connection) recycles the
+    /// object for a completely new peer, and no data can have been delivered
+    /// before the handshake completed, so the stream is still pristine and is
+    /// reused as-is — exactly as `outboundPackets` is.
+    ///
+    /// `nonisolated` for the same reason `outboundPackets` is: reading the
+    /// property hands out an immutable, `Sendable` handle, while every chunk
+    /// travelling through it is produced under this actor's isolation.
+    public nonisolated let inbound: AsyncStream<[UInt8]>
+
+    /// The write end of `inbound`. Private: nothing outside this type may
+    /// inject bytes into a connection's receive stream, or end it.
+    private let inboundContinuation: AsyncStream<[UInt8]>.Continuation
+
+    /// How many chunks have been yielded to `inbound` over this connection's
+    /// whole lifetime — monotonic, never reset, the exact receive-side
+    /// counterpart of `outboundSegmentsEmitted`, and deliberately not `public`
+    /// for the same reason: it is an in-module seam for consumers that must
+    /// drain synchronously with the state machine, not part of this type's
+    /// API. (`AsyncStream` has no way to report "nothing more is buffered
+    /// right now"; `next()` would simply suspend.)
+    private(set) var inboundChunksEmitted = 0
+
     /// Whether `close()` has been called but this side's FIN hasn't been
     /// emitted yet, because `outboundBuffer` still held bytes the send
     /// window couldn't admit.
@@ -400,6 +462,9 @@ public actor TCPConnection {
         let (stream, continuation) = AsyncStream<TCPOutboundSegment>.makeStream()
         self.outboundPackets = stream
         self.outboundContinuation = continuation
+        let (inboundStream, inboundContinuation) = AsyncStream<[UInt8]>.makeStream()
+        self.inbound = inboundStream
+        self.inboundContinuation = inboundContinuation
     }
 
     /// Puts a payload-free control segment (SYN-ACK/ACK/RST/FIN) on
@@ -420,6 +485,45 @@ public actor TCPConnection {
     private func emit(_ segment: TCPOutboundSegment) {
         outboundSegmentsEmitted += 1
         outboundContinuation.yield(segment)
+    }
+
+    /// Hands whatever `pendingInboundBytes` accumulated during the current
+    /// `receive(_:payload:)` call to `inbound`, as one chunk, and clears it.
+    ///
+    /// Synchronous and non-suspending for the same reason `emit(_:)` is
+    /// (`Continuation.yield` never suspends on an unbounded stream), so no
+    /// other task can re-enter this actor between the bytes leaving the
+    /// staging buffer and arriving on the stream.
+    ///
+    /// A no-op when nothing was staged: an empty chunk on `inbound` would be
+    /// indistinguishable at the consumer from a real zero-byte delivery, and
+    /// the state machine has no such thing to report.
+    private func flushInbound() {
+        guard !pendingInboundBytes.isEmpty else { return }
+        inboundChunksEmitted += 1
+        inboundContinuation.yield(pendingInboundBytes)
+        pendingInboundBytes = []
+    }
+
+    /// Ends `inbound` — the peer will never send another byte on this
+    /// connection (its FIN was consumed, or an RST aborted things).
+    ///
+    /// **Flushes first, always.** A FIN can carry payload of its own (RFC 793
+    /// §3.3 puts the FIN at the sequence number immediately *after* whatever
+    /// bytes rode with it), so the very same `receive(_:payload:)` call that
+    /// reaches a "peer is done" transition may also have just staged the last
+    /// chunk of the stream. Finishing before flushing would silently drop
+    /// exactly those bytes. Callers already flush on the normal path (see
+    /// `processInboundDataAndFin`); doing it here as well makes that ordering
+    /// impossible to get wrong from any future call site.
+    ///
+    /// Idempotent: `Continuation.finish()` after a first `finish()` does
+    /// nothing, which is what lets the FIN-consuming handlers call this
+    /// without each having to know whether some earlier transition already
+    /// did.
+    private func finishInbound() {
+        flushInbound()
+        inboundContinuation.finish()
     }
 
     /// Processes one inbound segment against the connection's current state,
@@ -609,27 +713,6 @@ public actor TCPConnection {
         return finSegment()
     }
 
-    /// Returns, and clears, whatever in-order bytes have been delivered but
-    /// not yet read.
-    ///
-    /// Non-blocking: returns `nil` immediately if nothing is available yet,
-    /// rather than suspending until data arrives. The brief's Interfaces
-    /// section describes a future async-waiting design for this method
-    /// ("waits if none yet") for `IPStack` (Task 9) to build on, but none of
-    /// this task's required tests exercise that waiting behavior — one
-    /// (`buffers an out-of-order segment...`) specifically requires `read()`
-    /// to return immediately (`nil`/empty) when nothing is deliverable yet,
-    /// which a blocking implementation would hang on. Adding a
-    /// continuation/`AsyncStream`-based wait now, untested, would be exactly
-    /// the "speculative untested code path" prior reviews have flagged;
-    /// left for whichever task actually needs and can test that behavior.
-    public func read() async -> [UInt8]? {
-        guard !readQueue.isEmpty else { return nil }
-        let data = readQueue
-        readQueue = []
-        return data
-    }
-
     /// Queues `data` for transmission and immediately sends as much of it
     /// (plus anything already buffered from an earlier call) as the current
     /// send window allows: `min(receiverWindow, congestionWindow)` minus
@@ -646,9 +729,8 @@ public actor TCPConnection {
     /// closed) — deliberately still doesn't extend `write()` to it: no test
     /// in this task's scope exercises that half-close-send path, and adding
     /// it untested now would be exactly the "speculative untested code
-    /// path" this file's own `read()` doc comment above already warns
-    /// against. Left for whichever later task actually needs and can test
-    /// it.
+    /// path" prior reviews of this file have repeatedly flagged. Left for
+    /// whichever later task actually needs and can test it.
     ///
     /// Also drops the data once `close()` has been called: the application has
     /// declared it has nothing further to send, and RFC 793 §3.5's CLOSE
@@ -1024,6 +1106,12 @@ public actor TCPConnection {
             // The ACK itself is `dataOrFinAck` above (already covers the
             // FIN's own sequence number, per `processInboundDataAndFin`).
             state = .closeWait
+            // The peer's sending direction is now closed for good, so this is
+            // `inbound`'s EOF. Safe to call here — and only here, *after*
+            // `processInboundDataAndFin` returned — because that method's
+            // `defer` has already flushed any payload this same FIN segment
+            // carried. See `finishInbound()`.
+            finishInbound()
         }
 
         if segment.flags.contains(.ack) {
@@ -1072,7 +1160,7 @@ public actor TCPConnection {
     }
 
     /// The receive-side half of `receiveWhileEstablished`: in-order data is
-    /// appended to the read queue and advances `receiveNext`, and
+    /// staged for `inbound` and advances `receiveNext`, and
     /// out-of-order data is buffered untouched and gets a duplicate ACK for
     /// the current (unchanged) `receiveNext` — the signal RFC 5681 §2's
     /// fast-retransmit logic watches for.
@@ -1099,7 +1187,7 @@ public actor TCPConnection {
             // rest, and advance `receiveNext` past it.
             let alreadyDelivered = Int(expected - segmentStart)
             let newBytes = Array(payload[alreadyDelivered...])
-            readQueue.append(contentsOf: newBytes)
+            pendingInboundBytes.append(contentsOf: newBytes)
             var newExpected = expected + Int32(newBytes.count)
             receiveNext = newExpected
             mergeContiguousOutOfOrderSegments()
@@ -1142,6 +1230,19 @@ public actor TCPConnection {
     /// reports whether the FIN was actually consumed (`finConsumed`), since
     /// the transition target differs by caller.
     private func processInboundDataAndFin(_ segment: TCPHeader, payload: [UInt8]) -> (ack: TCPHeader?, finConsumed: Bool) {
+        // The single point where reassembled bytes leave for `inbound`. This
+        // method (via `processInboundData` and, through it,
+        // `mergeContiguousOutOfOrderSegments`) is the *only* thing in this file
+        // that stages any, so one flush here covers every delivery path.
+        //
+        // `defer` rather than a flush at each `return`, because the ordering is
+        // load-bearing in both directions and must hold on every exit path:
+        // it runs before control returns to the caller, so a caller that
+        // reacts to `finConsumed` by ending the stream (see
+        // `receiveWhileEstablished`) is guaranteed to see this FIN's own
+        // piggybacked payload already yielded, not dropped behind the
+        // `finish()`.
+        defer { flushInbound() }
         guard let expected = receiveNext else { return (nil, false) }
 
         var ack: TCPHeader?
@@ -1215,6 +1316,13 @@ public actor TCPConnection {
         }
 
         if finConsumed {
+            // Same EOF point as `receiveWhileEstablished`'s, for the other two
+            // states in which the peer's FIN can still be outstanding. Both
+            // targets below (CLOSING and TIME-WAIT) mean the peer's sending
+            // direction is closed; which one this lands in depends only on
+            // whether *our* FIN has been acknowledged yet, which the receive
+            // stream has nothing to do with.
+            finishInbound()
             if localFinAcked {
                 enterTimeWait()
             } else {
@@ -1254,6 +1362,7 @@ public actor TCPConnection {
             emit(finAck)
         }
         if finConsumed {
+            finishInbound()
             enterTimeWait()
         }
     }
@@ -1366,8 +1475,9 @@ public actor TCPConnection {
     /// field) on every outbound ACK/data/FIN segment this file builds
     /// (`dataSegment`, `ackResponse`, `finSegment`). This connection has no
     /// notion of a bounded receive buffer that could ever need to throttle
-    /// the peer -- `readQueue`/`outOfOrderSegments` both grow unbounded --
-    /// so it always advertises the largest unscaled value representable,
+    /// the peer -- `outOfOrderSegments` and `inbound`'s own unbounded stream
+    /// buffer both grow without limit -- so it always advertises the largest
+    /// unscaled value representable,
     /// mirroring `receiverWindow`'s own "deliberately generous" initial
     /// assumption about what the *peer* can accept before any real value
     /// has been observed from them.
@@ -1447,12 +1557,17 @@ public actor TCPConnection {
         localFinSequence = nil
         localPort = 0
         remotePort = 0
-        readQueue = []
+        pendingInboundBytes = []
         outOfOrderSegments = []
         retransmissionQueue = []
         outboundBuffer = []
         timeWaitRemaining = nil
         closeRequested = false
+        // `inbound` is deliberately NOT finished here — see its doc comment.
+        // This path is only reachable from `.synReceived`, i.e. before the
+        // handshake ever completed, so not one byte can have been delivered
+        // on it; the stream is still pristine and is reused for whatever peer
+        // connects next, exactly as `outboundPackets` is.
     }
 
     /// RFC 793 §3.9: an abrupt RST in any synchronized state (ESTABLISHED
@@ -1470,12 +1585,22 @@ public actor TCPConnection {
     /// this call could ever have emitted anything.
     private func resetConnection() {
         state = .closed
-        readQueue = []
+        // Cleared *before* `finishInbound()`, so its flush is a deliberate
+        // no-op: an abort discards undelivered bytes rather than racing them
+        // out ahead of the EOF. (In practice this buffer is always already
+        // empty here — `receive(_:payload:)`'s RST branch runs before any
+        // state handler, so nothing staged during this call — but the clear
+        // has to precede the finish for the intent to be unambiguous.)
+        pendingInboundBytes = []
         outOfOrderSegments = []
         retransmissionQueue = []
         outboundBuffer = []
         timeWaitRemaining = nil
         closeRequested = false
+        // The connection is over abruptly: no further byte can ever arrive on
+        // `inbound`, and a consumer parked in `next()` has to learn that now
+        // rather than hang for the life of the process.
+        finishInbound()
     }
 
     /// The send-side half of `receiveWhileEstablished`: updates
@@ -1784,7 +1909,7 @@ public actor TCPConnection {
 
     /// After `receiveNext` advances, repeatedly checks the (sorted)
     /// out-of-order buffer for a segment that is now contiguous with (or
-    /// overlaps) `receiveNext`, folding it into `readQueue` and advancing
+    /// overlaps) `receiveNext`, folding it into `pendingInboundBytes` and advancing
     /// `receiveNext` again — looping so that multiple buffered segments
     /// chained back-to-back all get merged in one call, not just a single
     /// gap's worth.
@@ -1810,7 +1935,7 @@ public actor TCPConnection {
 
             let alreadyDelivered = Int(expected - sequence)
             let newBytes = Array(bytes[alreadyDelivered...])
-            readQueue.append(contentsOf: newBytes)
+            pendingInboundBytes.append(contentsOf: newBytes)
             receiveNext = expected + Int32(newBytes.count)
         }
     }
