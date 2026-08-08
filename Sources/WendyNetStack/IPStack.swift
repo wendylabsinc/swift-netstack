@@ -129,6 +129,17 @@ public actor IPStack {
     /// `next()` on a packet that will never come.
     ///
     /// Deliberately not `public`: this is an in-module seam, not API.
+    ///
+    /// **Sums only currently-owned connections.** `connections` never removes
+    /// an entry today — reaping a connection that reaches `.closed` is
+    /// explicitly out of scope (see `connections`' own doc comment and I10 in
+    /// the final whole-branch review) — so this total is monotonic for as
+    /// long as that stays true. Whichever future task adds eviction must not
+    /// let a connection's contribution simply disappear from this sum on
+    /// removal: a caller mid-wait on a delta computed before an eviction
+    /// would see the total *decrease*, not just stop growing, which is exactly
+    /// the negative-range crash `outboundSegments(from:whileRunning:)` in
+    /// `AsyncStreamTestHelpers.swift` has no defense against.
     var outboundPacketsEmitted: Int {
         get async {
             var total = 0
@@ -143,6 +154,12 @@ public actor IPStack {
     /// created `TCPConnection` (i.e. once per previously-unseen 4-tuple's
     /// first inbound SYN), never for a segment dispatched to an
     /// already-existing connection.
+    ///
+    /// The handler receives the connection to read its `inbound` byte stream
+    /// and call `write(_:)`/`close()` on — never to read its `outboundPackets`
+    /// directly, which this stack's own bridge task is already draining (see
+    /// that property's doc comment on `TCPConnection`); use this stack's own
+    /// `outboundPackets` for the connection's serialized, addressed bytes.
     private var newTCPConnectionHandler: (@Sendable (TCPConnection) async -> Void)?
 
     /// Installed via `onNewUDPDatagram(_:)`; fired once per inbound UDP

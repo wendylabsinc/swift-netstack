@@ -295,6 +295,19 @@ public actor TCPConnection {
     /// the property hands out the stream itself, which needs no actor hop,
     /// while every element that travels through it is still produced under
     /// this actor's isolation.
+    ///
+    /// **Single-consumer, like every `AsyncStream`.** For a connection
+    /// `IPStack` created, `IPStack` itself is already draining this stream
+    /// continuously (a per-connection bridge task, forwarding each segment
+    /// into `IPStack.outboundPackets` as a serialized packet) — a second,
+    /// independent consumer (e.g. code reached from `onNewTCPConnection`'s
+    /// handler reading this property directly) does not get its own copy of
+    /// what's already gone by, and does not merely miss a few segments: a
+    /// second concurrent iterator over the same `AsyncStream` traps outright.
+    /// A handler that needs this connection's outbound bytes should read them
+    /// from `IPStack.outboundPackets` (already serialized, already addressed)
+    /// instead of touching this property on a connection it didn't create
+    /// itself.
     public nonisolated let outboundPackets: AsyncStream<TCPOutboundSegment>
 
     /// The write end of `outboundPackets`. Private: nothing outside this type
