@@ -832,9 +832,12 @@ import Testing
     @Test func `the RST abort() emits is acceptable to a real peer whose RCV.NXT has caught up, which closes without answering it`() async throws {
         // The point of the sequence number `abort()` picks: a peer runs RFC
         // 793 §3.9's acceptability test on it *before* its RST branch, and an
-        // unacceptable RST is dropped (leaving the peer wedged) — or, worse, a
-        // sequence number outside the window on a non-RST segment would draw a
-        // challenge ACK. Only a real second `TCPConnection` proves which.
+        // unacceptable RST is silently dropped (per §3.9's RST carve-out) —
+        // leaving the peer wedged, not reset. A real second `TCPConnection`
+        // is what proves the RST actually landed, since `state == .closed`
+        // below is the only observable evidence either way (an unacceptable
+        // RST draws no response at all, so `clientResponse.isEmpty` alone
+        // can't distinguish "accepted" from "silently dropped").
         //
         // This is the *settled* case: every byte the server sent has been
         // delivered, so the RST's SND.NXT lands exactly on the client's
@@ -861,9 +864,10 @@ import Testing
         let clientResponse = await outboundSegments(from: client) {
             await client.receive(reset[0].header, payload: reset[0].payload)
         }
-        // An *acceptable* in-window RST is never answered. A single segment
-        // here would mean the §3.9 acceptability check rejected it and sent a
-        // challenge ACK instead — i.e. the abort never actually reset the peer.
+        // An in-window RST draws no response, acceptable or not — §3.9's
+        // carve-out is silent-drop either way. `state == .closed` (not this
+        // emptiness check alone) is what actually proves the RST was accepted
+        // and applied, rather than silently dropped as unacceptable.
         #expect(clientResponse.isEmpty)
         #expect(await client.state == .closed)
     }
