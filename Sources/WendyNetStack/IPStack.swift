@@ -340,15 +340,16 @@ public actor IPStack {
     /// count that is by construction already buffered: `TCPConnection` is an
     /// actor and yields synchronously, so every segment an action produced is
     /// in the stream before the `await` on that action returns here. That is
-    /// what makes each `next()` below return without ever actually
-    /// suspending, and therefore what keeps this drain from blocking on a
-    /// stream that has no way to say "nothing more right now".
+    /// what keeps this drain from blocking on a stream that has no way to say
+    /// "nothing more right now" — each `next()` below has a value waiting for
+    /// it and returns promptly.
     ///
     /// The watermark is advanced to `emitted` *before* the first `next()`,
-    /// not after the loop. `IPStack` is a public actor and every `await` here
-    /// gives up its isolation — including `next()`, which goes through
-    /// `withUnsafeContinuation` and so is a real suspension point even when a
-    /// value is already buffered. Two concurrent entry points on the same
+    /// not after the loop. "Promptly" above is not "synchronously": `next()`
+    /// is a nonisolated `async` function, so awaiting it always hops off
+    /// `IPStack`'s isolation (SE-0338) even when the value it returns was
+    /// already buffered — it is a real suspension point, just one the
+    /// runtime resumes immediately once scheduled. Two concurrent entry points on the same
     /// connection (say `receive(_:)` and `sendTCP(_:on:)`) can therefore
     /// interleave inside this loop; if both observed the same stale
     /// watermark, both would reserve the same elements, one would consume the
