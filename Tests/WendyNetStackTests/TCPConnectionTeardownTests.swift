@@ -829,16 +829,19 @@ import Testing
         #expect(await waited == nil)
     }
 
-    @Test func `the RST abort() emits is acceptable to a real peer, which closes without answering it`() async throws {
+    @Test func `the RST abort() emits is acceptable to a real peer whose RCV.NXT has caught up, which closes without answering it`() async throws {
         // The point of the sequence number `abort()` picks: a peer runs RFC
         // 793 §3.9's acceptability test on it *before* its RST branch, and an
         // unacceptable RST is dropped (leaving the peer wedged) — or, worse, a
         // sequence number outside the window on a non-RST segment would draw a
         // challenge ACK. Only a real second `TCPConnection` proves which.
+        //
+        // This is the *settled* case: every byte the server sent has been
+        // delivered, so the RST's SND.NXT lands exactly on the client's
+        // RCV.NXT — §3.9's lower bound, inclusive. The genuinely-ahead case is
+        // the next test.
         let (client, server) = try await connectedPair()
 
-        // Data in flight in the aborting direction, so SND.NXT is genuinely
-        // past ISS+1 and the peer's RCV.NXT has moved with it.
         let serverData = await outboundSegments(from: server) {
             await server.write([1, 2, 3, 4, 5])
         }
@@ -852,6 +855,8 @@ import Testing
         }
         #expect(reset.count == 1)
         #expect(reset[0].header.flags == [.rst])
+        // One past the five delivered bytes: exactly the client's RCV.NXT.
+        #expect(reset[0].header.sequenceNumber == serverData[0].header.sequenceNumber + 5)
 
         let clientResponse = await outboundSegments(from: client) {
             await client.receive(reset[0].header, payload: reset[0].payload)
@@ -859,6 +864,45 @@ import Testing
         // An *acceptable* in-window RST is never answered. A single segment
         // here would mean the §3.9 acceptability check rejected it and sent a
         // challenge ACK instead — i.e. the abort never actually reset the peer.
+        #expect(clientResponse.isEmpty)
+        #expect(await client.state == .closed)
+    }
+
+    @Test func `the RST abort() emits is still acceptable with data in flight, where SND.NXT is ahead of the peer's RCV.NXT`() async throws {
+        // The case that actually exercises the *choice* of SND.NXT rather than
+        // just the equal boundary: the server's data segment is deliberately
+        // never delivered, so when the abort fires, SND.NXT sits five octets
+        // beyond anything the client has seen. §3.9's window test has to accept
+        // it on the strength of RCV.WND alone.
+        //
+        // Worth knowing (and not something this stack can assert on its own):
+        // a stricter RFC 5961 peer — Darwin's own stack, which is the real peer
+        // on device — answers an ahead-of-RCV.NXT reset with a challenge ACK
+        // rather than resetting. Since `abort()` has already moved this side to
+        // `.closed`, that challenge would go unanswered and the app's socket
+        // would fall back to timing out. Using SND.NXT is still the standard
+        // choice (RFC 793 §3.8, and Linux's `tcp_send_active_reset` does the
+        // same), so this documents the residual rather than working around it.
+        let (client, server) = try await connectedPair()
+
+        let serverData = await outboundSegments(from: server) {
+            await server.write([1, 2, 3, 4, 5])
+        }
+        #expect(serverData.count == 1)
+        // Deliberately NOT delivered to the client.
+
+        let reset = await outboundSegments(from: server) {
+            await server.abort()
+        }
+        #expect(reset.count == 1)
+        #expect(reset[0].header.flags == [.rst])
+        // Genuinely ahead: the client's RCV.NXT is still at the data segment's
+        // own start, and the reset sits five octets past it.
+        #expect(reset[0].header.sequenceNumber == serverData[0].header.sequenceNumber + 5)
+
+        let clientResponse = await outboundSegments(from: client) {
+            await client.receive(reset[0].header, payload: reset[0].payload)
+        }
         #expect(clientResponse.isEmpty)
         #expect(await client.state == .closed)
     }
