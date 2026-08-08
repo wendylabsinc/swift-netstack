@@ -347,6 +347,22 @@ public actor TCPConnection {
     /// `nonisolated` for the same reason `outboundPackets` is: reading the
     /// property hands out an immutable, `Sendable` handle, while every chunk
     /// travelling through it is produced under this actor's isolation.
+    ///
+    /// Three things to know as a consumer:
+    /// - **Unbounded, no backpressure.** `AsyncStream`'s default buffering
+    ///   policy is `.unbounded` — a consumer that stops calling `next()`
+    ///   doesn't slow this connection down; bytes queue in memory instead
+    ///   (the same "no bounded receive buffer" tradeoff `receiverWindow`'s
+    ///   own doc comment already accepts for this stack's current scope).
+    /// - **Single-consumer.** `AsyncStream` supports exactly one active
+    ///   iterator; a second concurrent `for await`/`next()` over the same
+    ///   `inbound` traps. Bridge to at most one consumer per connection.
+    /// - **A connection abandoned before EOF never finishes this.** If a
+    ///   caller simply stops driving `receive(_:payload:)` for a connection
+    ///   sitting in `.established`/`.finWait2` (no FIN, no RST ever arrives),
+    ///   `inbound` stays open forever — this task doesn't add any idle-timeout
+    ///   or reaping behavior (already-tracked as deferred scope, see I10 in
+    ///   the final whole-branch review).
     public nonisolated let inbound: AsyncStream<[UInt8]>
 
     /// The write end of `inbound`. Private: nothing outside this type may

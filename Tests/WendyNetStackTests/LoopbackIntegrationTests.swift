@@ -73,7 +73,7 @@ import Testing
             }
 
             let chunk = await harness.pumpAndRead()
-        if !chunk.isEmpty {
+            if !chunk.isEmpty {
                 received.append(contentsOf: chunk)
                 continue
             }
