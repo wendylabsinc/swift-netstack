@@ -307,14 +307,17 @@ public actor TCPConnection {
     /// as-constructed state; the stream itself survives that transition, so
     /// its running total has to as well).
     ///
-    /// Exists purely so in-module consumers that must drain synchronously
-    /// with the state machine — `IPStack`, whose `receive(_:)`/`sendTCP(_:on:)`/
-    /// `closeTCP(on:)`/`advanceTime(by:on:)` all still return the concrete
-    /// `[[UInt8]]` an action produced — can take exactly the number of
-    /// segments that action emitted, rather than blocking on an
-    /// `AsyncStream` that has no way to report "nothing more is buffered
-    /// right now". Deliberately not `public`: it is a transitional seam for
-    /// `IPStack`'s own restructuring (Task 15), not part of this type's API.
+    /// Exists so in-module consumers that must drain in lockstep with the
+    /// state machine can take exactly the number of segments a given action
+    /// emitted, rather than blocking on an `AsyncStream` that has no way to
+    /// report "nothing more is buffered right now" — its `next()` would simply
+    /// suspend. `IPStack` no longer pull-drains connections (its bridge tasks
+    /// consume them continuously), but it still sums this counter across its
+    /// connections to answer the same question one level up, and the loopback
+    /// harness and stream test helpers both depend on it directly.
+    ///
+    /// Deliberately not `public`: an in-module seam, not part of this type's
+    /// API. A consumer outside the module has the stream and nothing else.
     private(set) var outboundSegmentsEmitted = 0
 
     /// Every in-order byte the peer sends, in stream order, as contiguous

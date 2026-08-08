@@ -81,6 +81,42 @@ func inboundChunks(
     return await collectExactly(after - before, from: connection.inbound)
 }
 
+/// The `IPStack`-level counterpart of `outboundSegments(from:whileRunning:)`:
+/// runs `action` and returns exactly the raw IP packets `stack` put on its
+/// aggregate `outboundPackets` stream as a result — however many that turns
+/// out to be, including none.
+///
+/// Same construction and the same two guarantees (can't hang, restores
+/// exact-count assertions) as that function, but it earns them differently,
+/// because `IPStack`'s stream is fed *asynchronously*. Each connection the
+/// stack owns has a bridge `Task` forwarding that connection's segments onto
+/// the aggregate stream, so unlike a `TCPConnection` action — which has
+/// finished yielding by the time its `await` returns — an `IPStack` action can
+/// return before a single one of its packets has reached `outboundPackets`.
+/// A counter on `IPStack` recording what it has *forwarded* would therefore be
+/// racy to read here.
+///
+/// `IPStack.outboundPacketsEmitted` avoids that by counting what the
+/// connections *produced* rather than what the bridge has forwarded: it sums
+/// each connection's own `outboundSegmentsEmitted`, every one of which is
+/// exact and final by the time `action` returns. The delta is thus the precise
+/// number of packets that are already committed to arrive, and `collectExactly`
+/// below simply waits for the bridge tasks to deliver them — a wait that always
+/// terminates, since the segments are sitting buffered in the connections'
+/// streams already. A delta of zero calls `next()` zero times, which is what
+/// makes "this input produced no outbound packet at all" a real assertion here
+/// rather than a race against a timeout.
+@discardableResult
+func outboundPackets(
+    from stack: IPStack,
+    whileRunning action: () async -> Void
+) async -> [[UInt8]] {
+    let before = await stack.outboundPacketsEmitted
+    await action()
+    let after = await stack.outboundPacketsEmitted
+    return await collectExactly(after - before, from: stack.outboundPackets)
+}
+
 /// `inboundChunks(from:whileRunning:)` flattened to a single byte array, for
 /// the many assertions that care about the delivered byte *stream* and not
 /// about where one chunk ended and the next began.

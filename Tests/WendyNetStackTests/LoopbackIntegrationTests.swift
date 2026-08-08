@@ -342,10 +342,14 @@ private actor LoopbackHarness {
     /// element counted here is already buffered by the time this runs
     /// (`TCPConnection` is an actor and yields synchronously), so no `next()`
     /// below actually suspends.
-    /// The watermark is advanced before the first `next()`, matching
-    /// `IPStack.drainOutbound`: every `await` in here gives up this actor's
-    /// isolation, so reserving the range up front is what stops two
-    /// interleaved drains from both waiting on elements the other took.
+    /// The watermark is advanced before the first `next()`, not after the
+    /// loop: every `await` in here gives up this actor's isolation, so
+    /// reserving the range up front is what stops two interleaved drains from
+    /// both waiting on elements the other took. (`IPStack` used to hold an
+    /// identical watermark drain; it no longer does — a bridge task per
+    /// connection consumes each stream continuously there instead. This
+    /// harness still needs one, because it has to hand each side's segments to
+    /// the *other* side under fault injection, which is a pull, not a pipe.)
     private func drainClient() async -> [TCPOutboundSegment] {
         let emitted = await client.outboundSegmentsEmitted
         let alreadyDrained = clientDrained

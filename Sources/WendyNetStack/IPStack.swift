@@ -8,15 +8,21 @@
 /// packets to `receive(_:)` one at a time; this type parses the IPv4 header,
 /// dispatches by protocol number to either the right `TCPConnection`
 /// (creating one on an inbound SYN to a previously-unseen 4-tuple) or the
-/// UDP datagram handler, and wraps whatever response segments come back into
-/// full outbound IP packets.
+/// UDP datagram handler.
+///
+/// Nothing an entry point drives is handed back through its return value.
+/// Every raw IP packet this stack ever produces — an immediate SYN-ACK, a
+/// retransmission a timer released, data a reopened window finally admitted,
+/// a FIN that had been waiting on it — leaves through the single
+/// `outboundPackets` stream, in one place, for one consumer (the Mesh VPN's
+/// packet-tunnel provider, bridging it to `packetFlow.writePackets`).
 ///
 /// Traffic this stack originates rather than answers — application data,
-/// a close, and the retransmissions a real timer drives — goes out through
+/// a close, and the retransmissions a real timer drives — goes in through
 /// `sendTCP(_:on:)`, `closeTCP(on:)` and `advanceTime(by:on:)`, each taking
 /// a `TCPConnection` this stack handed to an `onNewTCPConnection(_:)`
-/// handler and returning the same `[[UInt8]]` of ready-to-transmit IP
-/// packets that `receive(_:)` does. `TCPConnection` itself has no IP-address
+/// handler, and comes back out on `outboundPackets` exactly like everything
+/// `receive(_:)` provokes. `TCPConnection` itself has no IP-address
 /// identity, so those addresses can only come from here.
 ///
 /// This stack's whole purpose (per the design doc) is terminating inbound
@@ -72,22 +78,66 @@ public actor IPStack {
     /// `.closed` is explicitly out of scope — see the brief).
     private var connections: [FourTuple: TCPConnection] = [:]
 
-    /// How many segments this stack has already taken off each connection's
-    /// `outboundPackets` stream.
+    /// The bridge task for each live connection: one long-running `Task` per
+    /// entry in `connections`, forwarding everything that connection puts on
+    /// its own `outboundPackets` stream onto this stack's aggregate one,
+    /// serialized into full IP+TCP packets addressed with its 4-tuple.
     ///
-    /// `TCPConnection` no longer *returns* the segments an action produced —
-    /// they all leave through one `AsyncStream` — but every method on this
-    /// type still hands its caller the concrete `[[UInt8]]` a single action
-    /// produced, so this stack has to take exactly the segments that action
-    /// emitted and no more. An `AsyncStream` can't report "nothing further is
-    /// buffered" (its `next()` would simply suspend), so the count comes from
-    /// the connection's own monotonic `outboundSegmentsEmitted` and this
-    /// watermark records how much of it has already been consumed here.
+    /// Held rather than discarded so that connection eviction (out of scope
+    /// here, tracked as I10) has something to cancel — nothing cancels these
+    /// today. They are also what makes each connection's stream
+    /// single-consumer, as `AsyncStream` requires: this bridge is the only
+    /// reader of `connection.outboundPackets` for any connection this stack
+    /// owns.
+    private var outboundBridgeTasks: [FourTuple: Task<Void, Never>] = [:]
+
+    /// Every raw IP packet this stack produces, from every connection it
+    /// owns, in one place.
     ///
-    /// Transitional: Task 15 restructures this type to consume each
-    /// connection's stream continuously, at which point both this dictionary
-    /// and `TCPConnection.outboundSegmentsEmitted` go away.
-    private var drainedOutboundCounts: [FourTuple: Int] = [:]
+    /// Unbounded-buffered and deliberately never finished, for the same reason
+    /// `TCPConnection.outboundPackets` never is: this stack has no terminal
+    /// state, and can accept a brand-new connection at any time.
+    ///
+    /// **Single-consumer**, like any `AsyncStream`: a second concurrent
+    /// iteration traps. **Ordering** is FIFO per connection — each connection
+    /// has its own bridge task reading its own FIFO stream, so segments never
+    /// overtake one another within a connection — but is arbitrary *between*
+    /// connections, which is exactly as much as a packet-tunnel consumer needs
+    /// (no TCP ordering guarantee spans two connections).
+    ///
+    /// `nonisolated` because it is an immutable, `Sendable` handle: reading it
+    /// hands out the stream itself and needs no actor hop.
+    public nonisolated let outboundPackets: AsyncStream<[UInt8]>
+
+    /// The write end of `outboundPackets`. Private: only this stack's own
+    /// bridge tasks may put a packet on it.
+    private let outboundContinuation: AsyncStream<[UInt8]>.Continuation
+
+    /// How many packets are committed to appear on `outboundPackets` over this
+    /// stack's whole lifetime — the sum of every owned connection's own
+    /// monotonic `outboundSegmentsEmitted`, since each of those segments
+    /// becomes exactly one packet.
+    ///
+    /// Deliberately counts what the connections *produced*, not what the
+    /// bridge tasks have *forwarded*. The bridges are asynchronous, so an
+    /// action can return before any of its packets has reached the aggregate
+    /// stream, and a forwarding counter would be racy to read; a production
+    /// counter is exact the moment the action's `await` returns, because
+    /// `TCPConnection` is an actor that yields synchronously. That makes this
+    /// the sound basis for an in-module consumer (the test target) that needs
+    /// to take exactly the packets one action provoked without risking a
+    /// `next()` on a packet that will never come.
+    ///
+    /// Deliberately not `public`: this is an in-module seam, not API.
+    var outboundPacketsEmitted: Int {
+        get async {
+            var total = 0
+            for connection in connections.values {
+                total += await connection.outboundSegmentsEmitted
+            }
+            return total
+        }
+    }
 
     /// Installed via `onNewTCPConnection(_:)`; fired exactly once per newly
     /// created `TCPConnection` (i.e. once per previously-unseen 4-tuple's
@@ -119,7 +169,27 @@ public actor IPStack {
     /// behavior fully deterministic and easy to test.
     private var nextInitialSequenceNumberValue: UInt32 = 1000
 
-    public init() {}
+    public init() {
+        (outboundPackets, outboundContinuation) = AsyncStream<[UInt8]>.makeStream()
+    }
+
+    /// Stops the bridge tasks when the stack itself goes away.
+    ///
+    /// Releasing a `Task` handle does not stop the task, and these tasks are
+    /// suspended on `next()` of a stream that is deliberately never finished —
+    /// so without this they would sit there forever after their `IPStack` was
+    /// gone, each keeping a whole `TCPConnection` alive with it. Cancellation
+    /// is what actually ends them: `AsyncStream`'s iteration terminates on
+    /// cancellation, the `for await` falls out, and the task completes.
+    ///
+    /// Distinct from the deferred connection-eviction work (I10), which is
+    /// about retiring individual `.closed` connections while the stack keeps
+    /// running; this is only the wholesale teardown at end of life.
+    deinit {
+        for task in outboundBridgeTasks.values {
+            task.cancel()
+        }
+    }
 
     /// Installs `handler`, replacing whatever handler (if any) was
     /// previously installed.
@@ -148,34 +218,33 @@ public actor IPStack {
         newUDPDatagramHandler = handler
     }
 
-    /// Processes one raw inbound IP packet, returning zero or more raw
-    /// outbound IP packets to send back.
+    /// Processes one raw inbound IP packet. Anything it provokes in reply
+    /// leaves on `outboundPackets`, not through a return value.
     ///
     /// Never throws: every parsing error (a malformed/truncated IPv4
     /// header, TCP header, or UDP header) is caught and treated as "drop
-    /// this packet" — silently returning `[]`, firing no handler — since a
-    /// single malformed packet from a buggy or hostile peer must never take
-    /// down the whole tunnel.
-    public func receive(_ packet: [UInt8]) async -> [[UInt8]] {
+    /// this packet" — silently doing nothing, firing no handler, putting
+    /// nothing on `outboundPackets` — since a single malformed packet from a
+    /// buggy or hostile peer must never take down the whole tunnel.
+    public func receive(_ packet: [UInt8]) async {
         guard let ipHeader = try? packet.withSpan({ span in try IPv4Header.parse(span) }) else {
-            return []
+            return
         }
 
         let ipHeaderLength = Int(ipHeader.ihl) * 4
-        guard packet.count >= ipHeaderLength else { return [] }
+        guard packet.count >= ipHeaderLength else { return }
         let ipPayload = Array(packet[ipHeaderLength...])
 
         switch ipHeader.protocolNumber {
         case 6:  // TCP
-            return await handleInboundTCP(ipHeader: ipHeader, ipPayload: ipPayload)
+            await handleInboundTCP(ipHeader: ipHeader, ipPayload: ipPayload)
         case 17:  // UDP
             await handleInboundUDP(ipHeader: ipHeader, ipPayload: ipPayload)
-            return []
         default:
             // Unsupported/unrecognized upper-layer protocol: nothing to
             // dispatch to, and no test in this task's scope exercises
             // anything beyond TCP/UDP.
-            return []
+            break
         }
     }
 
@@ -204,17 +273,16 @@ public actor IPStack {
         return ipHeader.serialize(payloadLength: udpBytes.count) + udpBytes
     }
 
-    /// Parses `ipPayload` as a TCP segment, dispatches it to the right
-    /// `TCPConnection` (looking one up by 4-tuple, or creating a new one if
-    /// this is a SYN to a previously-unseen 4-tuple), and wraps whatever
-    /// control response segments come back into full outbound IP+TCP
-    /// packets. Drops (returns `[]`) on a malformed TCP header, or on a
-    /// non-SYN segment addressed to a 4-tuple with no existing connection —
-    /// there is nothing to dispatch a stray data/ACK/FIN/RST segment to in
-    /// that case.
-    private func handleInboundTCP(ipHeader: IPv4Header, ipPayload: [UInt8]) async -> [[UInt8]] {
+    /// Parses `ipPayload` as a TCP segment and dispatches it to the right
+    /// `TCPConnection` — looking one up by 4-tuple, or creating a new one
+    /// (and the bridge task that carries its output onto `outboundPackets`)
+    /// if this is a SYN to a previously-unseen 4-tuple. Drops (does nothing)
+    /// on a malformed TCP header, or on a non-SYN segment addressed to a
+    /// 4-tuple with no existing connection — there is nothing to dispatch a
+    /// stray data/ACK/FIN/RST segment to in that case.
+    private func handleInboundTCP(ipHeader: IPv4Header, ipPayload: [UInt8]) async {
         guard let tcpHeader = try? ipPayload.withSpan({ span in try TCPHeader.parse(span) }) else {
-            return []
+            return
         }
 
         // RFC 793 §3.1's checksum is mandatory for TCP. `TCPHeader.parse`
@@ -229,7 +297,7 @@ public actor IPStack {
             sourceAddress: ipHeader.sourceAddress,
             destinationAddress: ipHeader.destinationAddress
         ) else {
-            return []
+            return
         }
 
         // Recomputed directly from the wire bytes (not from
@@ -256,134 +324,100 @@ public actor IPStack {
             let newConnection = TCPConnection(localISS: nextInitialSequenceNumber())
             connections[key] = newConnection
             connection = newConnection
+
+            // Started here, before anything can drive the connection, and
+            // before the handler below gets a chance to reach it directly:
+            // from this point on every segment it ever produces is carried
+            // onto `outboundPackets` without anyone having to ask. (Ordering
+            // between this task actually starting and the connection's first
+            // yield doesn't matter — the connection's stream is
+            // unbounded-buffered, so a segment produced before the loop's
+            // first `next()` is simply waiting there for it.)
+            //
+            // Only the continuation is captured, never `self`: this task never
+            // returns (the connection's stream is deliberately never finished),
+            // so a strong `self` capture would keep the whole stack alive for
+            // as long as the task, which is forever.
+            //
+            // Deliberately unstructured, and one of the few places that is the
+            // right call: this bridge has to outlive `handleInboundTCP`, and
+            // outlive it by the entire remaining life of the connection. A task
+            // group or `async let` would tie it to this method's scope and tear
+            // it down the moment the SYN finished being handled, which is
+            // exactly the opposite of what it is for. `outboundBridgeTasks`
+            // keeps the handle so eviction (I10) can cancel it later.
+            let continuation = outboundContinuation
+            outboundBridgeTasks[key] = Task {
+                for await segment in newConnection.outboundPackets {
+                    continuation.yield(Self.packet(for: segment, on: key))
+                }
+            }
+
             if let newTCPConnectionHandler {
                 await newTCPConnectionHandler(newConnection)
             }
         } else {
             // No existing connection, and this isn't a SYN that could start
             // one: nothing to dispatch this segment to.
-            return []
+            return
         }
 
         // Processing an inbound segment produces control segments
         // (ACK/SYN-ACK/RST) and, often, real data segments too — a
         // retransmission, a fast retransmit, previously-buffered `write()`
         // data that a newly-reopened window finally admits, or the FIN of a
-        // close that was waiting on that window. All of them arrive on the
-        // one `outboundPackets` stream, in the order the state machine
-        // produced them, so a single drain now covers what used to need both
-        // a return value and a separate `drainPendingOutbound()` call (the
-        // omission of which stranded every data segment inside the
-        // connection forever).
+        // close that was waiting on that window. All of them go onto the
+        // connection's own `outboundPackets` in the order the state machine
+        // produced them, and the bridge task above carries them onward in
+        // that same order — so nothing here has to collect, order, or return
+        // them.
         await connection.receive(tcpHeader, payload: tcpPayload)
-
-        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
     /// Writes `data` to `connection` (previously handed to a handler
-    /// installed via `onNewTCPConnection(_:)`) and returns the full outbound
-    /// IP+TCP packets carrying it, ready for the caller's
-    /// `packetFlow.writePackets` equivalent.
+    /// installed via `onNewTCPConnection(_:)`). The IP+TCP packets carrying
+    /// it appear on `outboundPackets`.
     ///
-    /// Returns `[]` for a connection this stack doesn't own — there is no
+    /// Does nothing for a connection this stack doesn't own — there is no
     /// 4-tuple to address the packets with, and this stack deliberately has
     /// no way to invent one (it only ever terminates connections that
     /// arrived addressed to it).
-    public func sendTCP(_ data: [UInt8], on connection: TCPConnection) async -> [[UInt8]] {
-        guard let key = fourTuple(for: connection) else { return [] }
+    public func sendTCP(_ data: [UInt8], on connection: TCPConnection) async {
+        guard owns(connection) else { return }
         await connection.write(data)
-        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
-    /// Closes `connection` (RFC 793 §3.5's CLOSE) and returns the resulting
-    /// outbound packets. The FIN may not be among them: if the send window
-    /// can't yet admit everything `write()` accepted, `TCPConnection` holds
-    /// the close pending and releases the FIN once a later inbound ACK
-    /// drains the buffer — at which point it comes out of `receive(_:)` (or
-    /// `outboundPackets(for:)`) like any other side-effect segment.
-    ///
-    /// When the FIN *does* come back immediately, it is now correctly ordered
-    /// after whatever data the same `close()` call flushed: both come off one
-    /// stream in production order, where this method used to serialize
-    /// `close()`'s FIN ahead of `drainPendingOutbound()`'s data and so put the
-    /// FIN on the wire before the bytes it sequence-follows.
-    public func closeTCP(on connection: TCPConnection) async -> [[UInt8]] {
-        guard let key = fourTuple(for: connection) else { return [] }
+    /// Closes `connection` (RFC 793 §3.5's CLOSE). The FIN may not follow
+    /// immediately: if the send window can't yet admit everything `write()`
+    /// accepted, `TCPConnection` holds the close pending and releases the FIN
+    /// once a later inbound ACK drains the buffer — at which point it reaches
+    /// `outboundPackets` like any other side-effect segment, correctly
+    /// ordered after the data it sequence-follows.
+    public func closeTCP(on connection: TCPConnection) async {
+        guard owns(connection) else { return }
         await connection.close()
-        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
     /// Advances `connection`'s notion of elapsed time — the hook a caller's
-    /// real timer drives — and returns whatever that produces as outbound
-    /// packets: a retransmission of the oldest unacknowledged segment
-    /// (RFC 6298 §5.4), or nothing at all if nothing is overdue.
-    public func advanceTime(by duration: Duration, on connection: TCPConnection) async -> [[UInt8]] {
-        guard let key = fourTuple(for: connection) else { return [] }
+    /// real timer drives. Whatever that produces (a retransmission of the
+    /// oldest unacknowledged segment, RFC 6298 §5.4, or nothing at all if
+    /// nothing is overdue) reaches `outboundPackets`.
+    public func advanceTime(by duration: Duration, on connection: TCPConnection) async {
+        guard owns(connection) else { return }
         await connection.advanceTime(by: duration)
-        return packets(for: await drainOutbound(from: connection, on: key), on: key)
     }
 
-    /// Serializes whatever `connection` has emitted since this stack last
-    /// drained it, without driving it further. Rarely needed —
-    /// `receive(_:)`, `sendTCP(_:on:)`, `closeTCP(on:)` and
-    /// `advanceTime(by:on:)` all drain as they go — but available for a
-    /// caller that reaches a `TCPConnection`'s own API directly.
-    public func outboundPackets(for connection: TCPConnection) async -> [[UInt8]] {
-        guard let key = fourTuple(for: connection) else { return [] }
-        return packets(for: await drainOutbound(from: connection, on: key), on: key)
-    }
-
-    /// Takes everything `connection` has yielded to its `outboundPackets`
-    /// stream since this stack last drained it, and advances the watermark.
-    ///
-    /// Reads exactly `outboundSegmentsEmitted - alreadyDrained` elements, a
-    /// count that is by construction already buffered: `TCPConnection` is an
-    /// actor and yields synchronously, so every segment an action produced is
-    /// in the stream before the `await` on that action returns here. That is
-    /// what keeps this drain from blocking on a stream that has no way to say
-    /// "nothing more right now" — each `next()` below has a value waiting for
-    /// it and returns promptly.
-    ///
-    /// The watermark is advanced to `emitted` *before* the first `next()`,
-    /// not after the loop. "Promptly" above is not "synchronously": `next()`
-    /// is a nonisolated `async` function, so awaiting it always hops off
-    /// `IPStack`'s isolation (SE-0338) even when the value it returns was
-    /// already buffered — it is a real suspension point, just one the
-    /// runtime resumes immediately once scheduled. Two concurrent entry points on the same
-    /// connection (say `receive(_:)` and `sendTCP(_:on:)`) can therefore
-    /// interleave inside this loop; if both observed the same stale
-    /// watermark, both would reserve the same elements, one would consume the
-    /// other's, and the loser would suspend on a `next()` that nothing is
-    /// going to satisfy — a hang, in a method the pre-stream
-    /// `drainPendingOutbound()` made atomic with a single synchronous array
-    /// swap. Reserving the range up front cannot prevent two racing callers
-    /// from splitting a batch between them, but it does bound the damage to
-    /// that mis-attribution: no caller ever waits for an element another one
-    /// already took.
-    private func drainOutbound(from connection: TCPConnection, on key: FourTuple) async -> [TCPOutboundSegment] {
-        let emitted = await connection.outboundSegmentsEmitted
-        let alreadyDrained = drainedOutboundCounts[key] ?? 0
-        guard emitted > alreadyDrained else { return [] }
-        drainedOutboundCounts[key] = emitted
-
-        var iterator = connection.outboundPackets.makeAsyncIterator()
-        var segments: [TCPOutboundSegment] = []
-        for _ in 0..<(emitted - alreadyDrained) {
-            guard let next = await iterator.next() else { break }
-            segments.append(next)
-        }
-        return segments
-    }
-
-    /// The 4-tuple `connection` is filed under, or `nil` if this stack
-    /// doesn't own it. Identity comparison (`===`) is exact here:
+    /// Whether `connection` is one this stack created and still owns — the
+    /// precondition every `TCPConnection`-taking entry point checks, since a
+    /// connection from anywhere else has no 4-tuple here and so nothing to
+    /// address its packets with. Identity comparison (`===`) is exact:
     /// `TCPConnection` is an actor, and every entry in `connections` was
     /// created by this stack itself.
-    private func fourTuple(for connection: TCPConnection) -> FourTuple? {
-        connections.first { $0.value === connection }?.key
+    private func owns(_ connection: TCPConnection) -> Bool {
+        connections.values.contains { $0 === connection }
     }
 
-    /// Wraps `segments` into full outbound IP+TCP packets for the connection
+    /// Wraps one segment into a full outbound IP+TCP packet for the connection
     /// filed under `key`.
     ///
     /// Every header `TCPConnection` produces already has its source/
@@ -393,25 +427,28 @@ public actor IPStack {
     /// — but `TCPConnection` has no IP-address fields at all, so the
     /// *addresses* have to come from here: outbound source is the 4-tuple's
     /// destination address (i.e. this stack's own), and vice versa.
-    private func packets(for segments: [TCPOutboundSegment], on key: FourTuple) -> [[UInt8]] {
+    ///
+    /// `static` so the bridge tasks can call it without hopping back onto this
+    /// actor — and, more to the point, without capturing `self` (see the
+    /// capture note where they're spawned). It reads nothing but its
+    /// arguments, so there is nothing to isolate.
+    private static func packet(for segment: TCPOutboundSegment, on key: FourTuple) -> [UInt8] {
         let sourceAddress = key.destinationAddress
         let destinationAddress = key.sourceAddress
 
-        return segments.map { segment in
-            let tcpBytes = segment.header.serialize(
-                payload: segment.payload,
-                sourceAddress: sourceAddress,
-                destinationAddress: destinationAddress
-            )
-            let ipHeader = IPv4Header(
-                totalLength: UInt16(20 + tcpBytes.count),
-                ttl: 64,
-                protocolNumber: 6,
-                sourceAddress: sourceAddress,
-                destinationAddress: destinationAddress
-            )
-            return ipHeader.serialize(payloadLength: tcpBytes.count) + tcpBytes
-        }
+        let tcpBytes = segment.header.serialize(
+            payload: segment.payload,
+            sourceAddress: sourceAddress,
+            destinationAddress: destinationAddress
+        )
+        let ipHeader = IPv4Header(
+            totalLength: UInt16(20 + tcpBytes.count),
+            ttl: 64,
+            protocolNumber: 6,
+            sourceAddress: sourceAddress,
+            destinationAddress: destinationAddress
+        )
+        return ipHeader.serialize(payloadLength: tcpBytes.count) + tcpBytes
     }
 
     /// Parses `ipPayload` as a UDP datagram and fires `onNewUDPDatagram`'s

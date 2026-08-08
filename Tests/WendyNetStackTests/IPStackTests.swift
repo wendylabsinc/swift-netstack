@@ -82,7 +82,7 @@ private func completeInboundHandshake(on stack: IPStack) async throws -> TCPSequ
         destinationAddress: (10, 0, 0, 2), destinationPort: 80,
         sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
     )
-    let synResponses = await stack.receive(synPacket)
+    let synResponses = await outboundPackets(from: stack) { await stack.receive(synPacket) }
     let synAck = try Array(synResponses[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
     let iss = synAck.sequenceNumber
 
@@ -91,7 +91,7 @@ private func completeInboundHandshake(on stack: IPStack) async throws -> TCPSequ
         destinationAddress: (10, 0, 0, 2), destinationPort: 80,
         sequenceNumber: 501, acknowledgmentNumber: (iss + 1).rawValue, flags: [.ack]
     )
-    _ = await stack.receive(ackPacket)
+    await outboundPackets(from: stack) { await stack.receive(ackPacket) }
     return iss
 }
 
@@ -127,7 +127,7 @@ private actor CallRecorder<Value: Sendable> {
             sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
         )
 
-        let responses = await stack.receive(packet)
+        let responses = await outboundPackets(from: stack) { await stack.receive(packet) }
 
         #expect(await recorder.count == 1)
         #expect(responses.count == 1)
@@ -157,7 +157,7 @@ private actor CallRecorder<Value: Sendable> {
             destinationAddress: (10, 0, 0, 2), destinationPort: 80,
             sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
         )
-        let synResponses = await stack.receive(synPacket)
+        let synResponses = await outboundPackets(from: stack) { await stack.receive(synPacket) }
         #expect(await recorder.count == 1)
         #expect(synResponses.count == 1)
 
@@ -172,7 +172,7 @@ private actor CallRecorder<Value: Sendable> {
             destinationAddress: (10, 0, 0, 2), destinationPort: 80,
             sequenceNumber: 501, acknowledgmentNumber: (iss + 1).rawValue, flags: [.ack]
         )
-        let ackResponses = await stack.receive(ackPacket)
+        let ackResponses = await outboundPackets(from: stack) { await stack.receive(ackPacket) }
 
         // The handler must not have fired again for the second packet: it
         // was dispatched to the already-existing connection.
@@ -212,7 +212,7 @@ private actor CallRecorder<Value: Sendable> {
             payload: [0xDE, 0xAD, 0xBE, 0xEF]
         )
 
-        let responses = await stack.receive(packet)
+        let responses = await outboundPackets(from: stack) { await stack.receive(packet) }
 
         #expect(responses.isEmpty)
         #expect(await recorder.count == 1)
@@ -243,7 +243,7 @@ private actor CallRecorder<Value: Sendable> {
         )
         packet[20 + 16] ^= 0xFF  // the TCP checksum field's high byte
 
-        let responses = await stack.receive(packet)
+        let responses = await outboundPackets(from: stack) { await stack.receive(packet) }
 
         #expect(responses.isEmpty)
         #expect(await recorder.count == 0)
@@ -261,7 +261,7 @@ private actor CallRecorder<Value: Sendable> {
         )
         packet[20 + 8] ^= 0xFF  // corrupt the payload, leaving the checksum stale
 
-        _ = await stack.receive(packet)
+        await stack.receive(packet)
 
         #expect(await recorder.count == 0)
     }
@@ -284,7 +284,7 @@ private actor CallRecorder<Value: Sendable> {
         packet[20 + 6] = 0
         packet[20 + 7] = 0
 
-        _ = await stack.receive(packet)
+        await stack.receive(packet)
 
         #expect(await recorder.count == 1)
         #expect(await recorder.values[0] == [0xDE, 0xAD, 0xBE, 0xEF])
@@ -303,7 +303,9 @@ private actor CallRecorder<Value: Sendable> {
         let connection = await recorder.values[0]
         #expect(await connection.state == .established)
 
-        let packets = await stack.sendTCP([0xC0, 0xFF, 0xEE], on: connection)
+        let packets = await outboundPackets(from: stack) {
+            await stack.sendTCP([0xC0, 0xFF, 0xEE], on: connection)
+        }
         #expect(packets.count == 1)
 
         // A full, valid IPv4 packet: `parse` validates the header checksum.
@@ -339,7 +341,9 @@ private actor CallRecorder<Value: Sendable> {
 
         let iss = try await completeInboundHandshake(on: stack)
         let connection = await recorder.values[0]
-        _ = await stack.sendTCP([0x01, 0x02, 0x03], on: connection)
+        await outboundPackets(from: stack) {
+            await stack.sendTCP([0x01, 0x02, 0x03], on: connection)
+        }
 
         // Three duplicate ACKs, none of them advancing SND.UNA: RFC 5681
         // §3.2's fast-retransmit trigger fires on the third.
@@ -350,7 +354,7 @@ private actor CallRecorder<Value: Sendable> {
                 destinationAddress: (10, 0, 0, 2), destinationPort: 80,
                 sequenceNumber: 501, acknowledgmentNumber: (iss + 1).rawValue, flags: [.ack]
             )
-            retransmitted += await stack.receive(dupAck)
+            retransmitted += await outboundPackets(from: stack) { await stack.receive(dupAck) }
         }
 
         #expect(retransmitted.count == 1)
@@ -358,7 +362,9 @@ private actor CallRecorder<Value: Sendable> {
         #expect(tcpChecksumIsValid(retransmitted[0]))
 
         // And the RTO path reaches the wire too, via the timer hook.
-        let onTimeout = await stack.advanceTime(by: .seconds(5), on: connection)
+        let onTimeout = await outboundPackets(from: stack) {
+            await stack.advanceTime(by: .seconds(5), on: connection)
+        }
         #expect(onTimeout.count == 1)
         #expect(tcpPayload(of: onTimeout[0]) == [0x01, 0x02, 0x03])
     }
@@ -372,10 +378,89 @@ private actor CallRecorder<Value: Sendable> {
 
         let garbage: [UInt8] = [0xFF, 0x00, 0x12, 0x34, 0x56]  // 5 bytes: shorter than a minimal 20-byte IPv4 header
 
-        let responses = await stack.receive(garbage)
+        let responses = await outboundPackets(from: stack) { await stack.receive(garbage) }
 
         #expect(responses.isEmpty)
         #expect(await tcpRecorder.count == 0)
         #expect(await udpRecorder.count == 0)
+    }
+
+    @Test func `every connection's SYN-ACK arrives on the stack's one aggregate outboundPackets stream`() async throws {
+        // The point of Task 15. Before it, each action returned only the
+        // packets *it* produced, so nothing ever proved that a connection's
+        // output reaches a caller through `IPStack` itself rather than through
+        // a per-action side channel -- and there was no single stream a
+        // packet-tunnel provider could bridge to `packetFlow.writePackets`.
+        // Two simultaneous connections make the aggregation claim real: both
+        // peers' replies come off the one stream, each still addressed to its
+        // own peer.
+        let stack = IPStack()
+
+        let firstSYN = makeTCPPacket(
+            sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
+            destinationAddress: (10, 0, 0, 2), destinationPort: 80,
+            sequenceNumber: 500, acknowledgmentNumber: 0, flags: [.syn]
+        )
+        let secondSYN = makeTCPPacket(
+            sourceAddress: (10, 0, 0, 7), sourcePort: 6000,
+            destinationAddress: (10, 0, 0, 2), destinationPort: 443,
+            sequenceNumber: 900, acknowledgmentNumber: 0, flags: [.syn]
+        )
+
+        let replies = await outboundPackets(from: stack) {
+            await stack.receive(firstSYN)
+            await stack.receive(secondSYN)
+        }
+        #expect(replies.count == 2)
+
+        // Each connection's bridge preserves its own ordering, and the two
+        // connections' packets stay distinguishable by their addressing.
+        for reply in replies {
+            let ip = try reply.withSpan { span in try IPv4Header.parse(span) }
+            let tcp = try Array(reply.dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
+            #expect(ip.sourceAddress == (10, 0, 0, 2))
+            #expect(tcp.flags == [.syn, .ack])
+            #expect(tcpChecksumIsValid(reply))
+
+            switch tcp.sourcePort {
+            case 80:
+                #expect(ip.destinationAddress == (10, 0, 0, 1))
+                #expect(tcp.destinationPort == 5000)
+                #expect(tcp.acknowledgmentNumber == TCPSequenceNumber(501))
+            case 443:
+                #expect(ip.destinationAddress == (10, 0, 0, 7))
+                #expect(tcp.destinationPort == 6000)
+                #expect(tcp.acknowledgmentNumber == TCPSequenceNumber(901))
+            default:
+                Issue.record("unexpected source port \(tcp.sourcePort) on an aggregate outbound packet")
+            }
+        }
+    }
+
+    @Test func `a segment produced by driving a connection directly still reaches the aggregate stream`() async throws {
+        // The bridge drains each connection *continuously*, not once per
+        // `IPStack` action, so output a caller provokes by reaching past this
+        // stack to the `TCPConnection` it was handed still gets serialized and
+        // delivered. The old pull-drain could only ever return what the action
+        // it was called from produced.
+        let stack = IPStack()
+        let recorder = CallRecorder<TCPConnection>()
+        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+
+        let iss = try await completeInboundHandshake(on: stack)
+        let connection = await recorder.values[0]
+
+        let packets = await outboundPackets(from: stack) {
+            await connection.write([0xAB, 0xCD])
+        }
+
+        #expect(packets.count == 1)
+        let ip = try packets[0].withSpan { span in try IPv4Header.parse(span) }
+        #expect(ip.sourceAddress == (10, 0, 0, 2))
+        #expect(ip.destinationAddress == (10, 0, 0, 1))
+        let tcp = try Array(packets[0].dropFirst(20)).withSpan { span in try TCPHeader.parse(span) }
+        #expect(tcp.sequenceNumber == iss + 1)
+        #expect(tcpPayload(of: packets[0]) == [0xAB, 0xCD])
+        #expect(tcpChecksumIsValid(packets[0]))
     }
 }
