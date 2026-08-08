@@ -765,6 +765,210 @@ import Testing
     }
 }
 
+/// RFC 793 §3.8's ABORT — the locally-initiated abrupt teardown, as opposed to
+/// the inbound-RST teardown the suite above covers. The distinguishing
+/// requirement is that an abort must *emit* a reset (the peer has no idea yet),
+/// where receiving one never does; everything else it must do is exactly what
+/// `resetConnection()` already did for the inbound direction.
+@Suite struct `tcp connection abort` {
+    @Test func `abort() while established emits a RST at SND.NXT and closes, discarding outstanding send state`() async throws {
+        let connection = try await establishedConnection(senderMaximumSegmentSize: 10)
+        let written = await outboundSegments(from: connection) {
+            await connection.write(Array(0..<10).map { UInt8($0) })
+        }
+        #expect(written.count == 1)  // now outstanding, tracked for retransmission
+
+        let reset = await outboundSegments(from: connection) {
+            await connection.abort()
+        }
+
+        // RFC 793 §3.8: "Send a reset segment: <SEQ=SND.NXT><CTL=RST>."
+        // SND.NXT is `localISS + 1` (1001) plus the ten bytes just sent.
+        #expect(reset.count == 1)
+        #expect(reset[0].header.flags == [.rst])
+        #expect(reset[0].header.sequenceNumber == TCPSequenceNumber(1011))
+        #expect(reset[0].payload.isEmpty)
+        // Addressed in this side's own send direction, like `dataSegment`/
+        // `finHeader` — not by swapping some inbound segment's ports, since
+        // an abort answers no segment at all.
+        #expect(reset[0].header.sourcePort == 80)
+        #expect(reset[0].header.destinationPort == 5000)
+
+        #expect(await connection.state == .closed)
+
+        // Exactly the discard an inbound RST performs: the segment written
+        // above must not be retransmitted after the abort.
+        let expired = await outboundSegments(from: connection) {
+            await connection.advanceTime(by: .seconds(10))
+        }
+        #expect(expired.isEmpty)
+    }
+
+    @Test func `abort() ends the inbound stream even with a consumer already awaiting, delivering no buffered bytes`() async throws {
+        let connection = try await establishedConnection()
+
+        // Buffer an out-of-order segment: an abort must discard it rather
+        // than race it out ahead of the end-of-stream.
+        var outOfOrder = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(510), acknowledgmentNumber: .init(1001))
+        outOfOrder.flags = [.ack]
+        let duplicateAck = await outboundSegments(from: connection) {
+            await connection.receive(outOfOrder, payload: [0xAA, 0xBB])
+        }
+        #expect(duplicateAck.count == 1)
+
+        async let waited = connection.inbound.first { _ in true }
+        // Let the waiter actually reach its suspension point before the abort
+        // lands — not load-bearing for the assertion, only for the scenario.
+        await Task.yield()
+
+        await outboundSegments(from: connection) {
+            await connection.abort()
+        }
+
+        #expect(await connection.state == .closed)
+        #expect(await waited == nil)
+    }
+
+    @Test func `the RST abort() emits is acceptable to a real peer, which closes without answering it`() async throws {
+        // The point of the sequence number `abort()` picks: a peer runs RFC
+        // 793 §3.9's acceptability test on it *before* its RST branch, and an
+        // unacceptable RST is dropped (leaving the peer wedged) — or, worse, a
+        // sequence number outside the window on a non-RST segment would draw a
+        // challenge ACK. Only a real second `TCPConnection` proves which.
+        let (client, server) = try await connectedPair()
+
+        // Data in flight in the aborting direction, so SND.NXT is genuinely
+        // past ISS+1 and the peer's RCV.NXT has moved with it.
+        let serverData = await outboundSegments(from: server) {
+            await server.write([1, 2, 3, 4, 5])
+        }
+        #expect(serverData.count == 1)
+        await outboundSegments(from: client) {
+            await client.receive(serverData[0].header, payload: serverData[0].payload)
+        }
+
+        let reset = await outboundSegments(from: server) {
+            await server.abort()
+        }
+        #expect(reset.count == 1)
+        #expect(reset[0].header.flags == [.rst])
+
+        let clientResponse = await outboundSegments(from: client) {
+            await client.receive(reset[0].header, payload: reset[0].payload)
+        }
+        // An *acceptable* in-window RST is never answered. A single segment
+        // here would mean the §3.9 acceptability check rejected it and sent a
+        // challenge ACK instead — i.e. the abort never actually reset the peer.
+        #expect(clientResponse.isEmpty)
+        #expect(await client.state == .closed)
+    }
+
+    @Test func `abort() while syn-received emits a RST at ISS+1, the sequence number the peer's own SYN-ACK would have carried`() async throws {
+        // The state where `sendNext` is still `nil` — the guard-interaction
+        // case a naive `sendNext!` would have trapped on, and where an
+        // arbitrary fallback would emit a sequence number no peer accepts.
+        let connection = TCPConnection(localISS: .init(1000))
+        var syn = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(500), acknowledgmentNumber: .init(0))
+        syn.flags = [.syn]
+        let synAck = await outboundSegments(from: connection) {
+            await connection.receive(syn, payload: [])
+        }
+        #expect(synAck.count == 1)
+        #expect(await connection.state == .synReceived)
+
+        let reset = await outboundSegments(from: connection) {
+            await connection.abort()
+        }
+        #expect(reset.count == 1)
+        #expect(reset[0].header.flags == [.rst])
+        // Our SYN occupied `localISS` itself, so SND.NXT is `localISS + 1`.
+        #expect(reset[0].header.sequenceNumber == TCPSequenceNumber(1001))
+        #expect(reset[0].header.sourcePort == 80)
+        #expect(reset[0].header.destinationPort == 5000)
+        #expect(await connection.state == .closed)
+    }
+
+    @Test func `abort() while listen or closed emits no RST, since there is no peer to reset`() async throws {
+        // RFC 793 §3.8's ABORT in LISTEN: "delete the TCB, enter CLOSED", with
+        // no reset sent — there is no connection, and `localPort`/`remotePort`
+        // are still 0, so any segment built here would be addressed to nobody.
+        let listening = TCPConnection(localISS: .init(1000))
+        let fromListen = await outboundSegments(from: listening) {
+            await listening.abort()
+        }
+        #expect(fromListen.isEmpty)
+        #expect(await listening.state == .closed)
+
+        // And idempotent from `.closed`: a second abort is a no-op, not a
+        // second reset (nor a trap on the already-finished inbound stream).
+        let fromClosed = await outboundSegments(from: listening) {
+            await listening.abort()
+        }
+        #expect(fromClosed.isEmpty)
+        #expect(await listening.state == .closed)
+    }
+
+    @Test func `abort() while time-wait closes immediately without emitting a RST`() async throws {
+        // Both FINs have been sent and acknowledged by TIME-WAIT, so RFC 793
+        // §3.8 sends no reset there ("respond with ok and delete the TCB") —
+        // the peer already knows the connection is over.
+        let connection = try await establishedConnection(timeWaitDuration: .seconds(240))
+        await outboundSegments(from: connection) {
+            await connection.close()
+        }
+        var ackOfFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
+        ackOfFin.flags = [.ack]
+        await outboundSegments(from: connection) {
+            await connection.receive(ackOfFin, payload: [])
+        }
+        var peerFin = TCPHeader(sourcePort: 5000, destinationPort: 80, sequenceNumber: .init(501), acknowledgmentNumber: .init(1002))
+        peerFin.flags = [.fin, .ack]
+        await outboundSegments(from: connection) {
+            await connection.receive(peerFin, payload: [])
+        }
+        #expect(await connection.state == .timeWait)
+
+        let reset = await outboundSegments(from: connection) {
+            await connection.abort()
+        }
+        #expect(reset.isEmpty)
+        #expect(await connection.state == .closed)
+
+        // The 2*MSL countdown is disarmed, not left to fire against a
+        // connection that is already closed.
+        let afterClosed = await outboundSegments(from: connection) {
+            await connection.advanceTime(by: .seconds(600))
+        }
+        #expect(afterClosed.isEmpty)
+        #expect(await connection.state == .closed)
+    }
+}
+
+/// Wires two real `TCPConnection`s together through a full handshake, so a
+/// segment one of them produces can be fed to the other exactly as it would be
+/// on the wire. Mirrors `LoopbackIntegrationTests.swift`'s helper of the same
+/// name, duplicated here (rather than shared) since that one is `private` to
+/// its own file, matching this file's existing precedent for
+/// `establishedConnection`.
+private func connectedPair() async throws -> (client: TCPConnection, server: TCPConnection) {
+    let client = TCPConnection(localISS: TCPSequenceNumber(1_000))
+    let server = TCPConnection(localISS: TCPSequenceNumber(9_000_000))
+
+    let syn = await client.openActively(localPort: 50_000, remotePort: 80)
+    let synAck = await outboundSegments(from: server) {
+        await server.receive(syn, payload: [])
+    }
+    let finalAck = await outboundSegments(from: client) {
+        await client.receive(synAck[0].header, payload: [])
+    }
+    await outboundSegments(from: server) {
+        await server.receive(finalAck[0].header, payload: [])
+    }
+    #expect(await client.state == .established)
+    #expect(await server.state == .established)
+    return (client, server)
+}
+
 /// Drives a `TCPConnection` through a full handshake for tests that need an
 /// established connection as their starting point, consuming everything that
 /// handshake puts on `outboundPackets` so each test starts with an empty

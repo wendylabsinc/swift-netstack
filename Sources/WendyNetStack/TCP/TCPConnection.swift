@@ -716,6 +716,67 @@ public actor TCPConnection {
         emit(fin)
     }
 
+    /// RFC 793 §3.8's ABORT: tears this connection down abruptly, *from this
+    /// side*, telling the peer with an outbound RST.
+    ///
+    /// The counterpart of the inbound-RST path (`receive(_:payload:)`'s RST
+    /// branch), and deliberately built on the very same cleanup
+    /// (`resetConnection()`) so the two can never diverge on what "aborted"
+    /// leaves behind: `.closed`, no buffered read/write/retransmission state,
+    /// and `inbound` finished so a consumer parked in `next()` learns now
+    /// rather than hanging for the life of the process. The *only* thing this
+    /// adds is emitting the reset — an inbound RST never needs to, since the
+    /// peer that sent it already knows.
+    ///
+    /// `outboundPackets` is deliberately NOT finished, exactly as it isn't on
+    /// any other route into `.closed`: a connection can still be recycled by
+    /// `returnToListen()`, and `IPStack`'s per-connection bridge task is the
+    /// single consumer of that stream for the connection's whole life. See
+    /// that property's own doc comment.
+    ///
+    /// **Which states send a reset** is §3.8's own table, not a simplification:
+    /// SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2 and CLOSE-WAIT send
+    /// `<SEQ=SND.NXT><CTL=RST>`; LISTEN and SYN-SENT have nothing to reset
+    /// (and, in LISTEN, not even ports to address a segment with — they're
+    /// still `0` until a SYN is received); CLOSING, LAST-ACK and TIME-WAIT
+    /// have already exchanged FINs, so the peer knows the connection is over
+    /// and §3.8 says only "respond with ok and delete the TCB". CLOSED is a
+    /// no-op, which also makes repeated `abort()` calls idempotent.
+    ///
+    /// SND.NXT is the sequence number that matters: it is precisely the peer's
+    /// RCV.NXT (plus whatever this side has in flight), so the reset lands
+    /// inside the peer's receive window and passes RFC 793 §3.9's
+    /// acceptability test — which a peer runs *before* its own RST branch, and
+    /// which silently drops an unacceptable RST. `sendNext ?? (localISS + 1)`
+    /// matches `ackResponse`/`finSegment`'s existing precedent for the states
+    /// (only `.synReceived`, here) where SND.NXT hasn't been committed yet but
+    /// this side's SYN has already consumed `localISS`.
+    ///
+    /// No ACK bit, no window and no timestamp option, matching the only other
+    /// reset this file builds (`receiveWhileSynReceived`'s). A peer processing
+    /// a reset moves straight to CLOSED without reading any of them, and
+    /// `timestampOptionIfNegotiated()` would additionally advance this side's
+    /// TSval clock as a side effect of a teardown.
+    public func abort() {
+        switch state {
+        case .synReceived, .established, .finWait1, .finWait2, .closeWait:
+            var reset = TCPHeader(
+                sourcePort: localPort,
+                destinationPort: remotePort,
+                sequenceNumber: sendNext ?? (localISS + 1),
+                acknowledgmentNumber: TCPSequenceNumber(0)
+            )
+            reset.flags = [.rst]
+            emit(reset)
+        case .listen, .synSent, .closing, .lastAck, .timeWait, .closed:
+            break
+        }
+        // Emitted first, then the cleanup — `resetConnection()` moves `state`
+        // to `.closed` and is what the switch above has to run ahead of, and
+        // nothing it clears is read while building the reset.
+        resetConnection()
+    }
+
     /// Emits this side's FIN and makes the corresponding state transition —
     /// but only once a close has actually been requested AND every byte
     /// `write()` accepted has been handed to `retransmissionQueue`. See
@@ -1608,13 +1669,21 @@ public actor TCPConnection {
     /// undelivered reads, out-of-order data, and anything still outstanding
     /// for retransmission — since none of it will ever be relevant again.
     ///
+    /// Also the cleanup half of `abort()` (RFC 793 §3.8's locally-initiated
+    /// ABORT), which does everything here and additionally emits an outbound
+    /// reset of its own beforehand — deliberately sharing this method rather
+    /// than duplicating it, so the two directions can never disagree about
+    /// what an aborted connection leaves behind.
+    ///
     /// Both this and `returnToListen()` used to also clear
     /// `pendingOutboundSegments`, "un-sending" segments that had been queued
     /// but not yet drained by the caller. There is no equivalent — a segment
-    /// yielded to `outboundPackets` is gone — and nothing is lost by that:
-    /// both routes are only ever reached from `receive(_:payload:)`'s RST
-    /// branch, which runs *before* any state handler and therefore before
-    /// this call could ever have emitted anything.
+    /// yielded to `outboundPackets` is gone — and nothing is lost by that.
+    /// The inbound routes into both are only ever reached from
+    /// `receive(_:payload:)`'s RST branch, which runs *before* any state
+    /// handler and therefore before this call could ever have emitted
+    /// anything; `abort()`'s own reset is emitted deliberately, immediately
+    /// before calling this, and is exactly the segment that must survive.
     private func resetConnection() {
         state = .closed
         // Cleared *before* `finishInbound()`, so its flush is a deliberate

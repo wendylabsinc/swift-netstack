@@ -118,8 +118,20 @@ private actor CallRecorder<Value: Sendable> {
 @Suite struct `ip stack` {
     @Test func `inbound SYN to an unseen four-tuple creates a connection and fires onNewTCPConnection`() async throws {
         let stack = IPStack()
-        let recorder = CallRecorder<Int>()
-        await stack.onNewTCPConnection { _ in await recorder.record(1) }
+        /// What the handler was actually told about the connection it was
+        /// handed — `TCPConnection` has no IP identity of its own, so the
+        /// destination 4-tuple the SYN was addressed to can only reach a
+        /// caller through this handler's parameters.
+        struct NewConnection: Sendable {
+            var destinationAddress: (UInt8, UInt8, UInt8, UInt8)
+            var destinationPort: UInt16
+        }
+        let recorder = CallRecorder<NewConnection>()
+        await stack.onNewTCPConnection { _, destinationAddress, destinationPort in
+            await recorder.record(
+                NewConnection(destinationAddress: destinationAddress, destinationPort: destinationPort)
+            )
+        }
 
         let packet = makeTCPPacket(
             sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
@@ -130,6 +142,14 @@ private actor CallRecorder<Value: Sendable> {
         let responses = await outboundPackets(from: stack) { await stack.receive(packet) }
 
         #expect(await recorder.count == 1)
+
+        // The 4-tuple half a relay policy actually needs: the mesh VIP and
+        // service port the inbound SYN was addressed *to*, not the source
+        // (which is this connection's own local identity).
+        let observed = await recorder.values[0]
+        #expect(observed.destinationAddress == (10, 0, 0, 2))
+        #expect(observed.destinationPort == 80)
+
         #expect(responses.count == 1)
 
         // The response should be a full IP+TCP SYN-ACK packet, addresses
@@ -150,7 +170,7 @@ private actor CallRecorder<Value: Sendable> {
     @Test func `a following segment for the same four-tuple dispatches to the existing connection, not a new one`() async throws {
         let stack = IPStack()
         let recorder = CallRecorder<TCPConnection>()
-        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+        await stack.onNewTCPConnection { connection, _, _ in await recorder.record(connection) }
 
         let synPacket = makeTCPPacket(
             sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
@@ -234,7 +254,7 @@ private actor CallRecorder<Value: Sendable> {
         // §3.9's acceptability test on an otherwise healthy connection.
         let stack = IPStack()
         let recorder = CallRecorder<Int>()
-        await stack.onNewTCPConnection { _ in await recorder.record(1) }
+        await stack.onNewTCPConnection { _, _, _ in await recorder.record(1) }
 
         var packet = makeTCPPacket(
             sourceAddress: (10, 0, 0, 1), sourcePort: 5000,
@@ -297,7 +317,7 @@ private actor CallRecorder<Value: Sendable> {
         // `sendUDP` was the only outbound builder in the type.
         let stack = IPStack()
         let recorder = CallRecorder<TCPConnection>()
-        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+        await stack.onNewTCPConnection { connection, _, _ in await recorder.record(connection) }
 
         let iss = try await completeInboundHandshake(on: stack)
         let connection = await recorder.values[0]
@@ -337,7 +357,7 @@ private actor CallRecorder<Value: Sendable> {
         // the connection forever.
         let stack = IPStack()
         let recorder = CallRecorder<TCPConnection>()
-        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+        await stack.onNewTCPConnection { connection, _, _ in await recorder.record(connection) }
 
         let iss = try await completeInboundHandshake(on: stack)
         let connection = await recorder.values[0]
@@ -373,7 +393,7 @@ private actor CallRecorder<Value: Sendable> {
         let stack = IPStack()
         let tcpRecorder = CallRecorder<Int>()
         let udpRecorder = CallRecorder<Int>()
-        await stack.onNewTCPConnection { _ in await tcpRecorder.record(1) }
+        await stack.onNewTCPConnection { _, _, _ in await tcpRecorder.record(1) }
         await stack.onNewUDPDatagram { _, _, _, _, _ in await udpRecorder.record(1) }
 
         let garbage: [UInt8] = [0xFF, 0x00, 0x12, 0x34, 0x56]  // 5 bytes: shorter than a minimal 20-byte IPv4 header
@@ -445,7 +465,7 @@ private actor CallRecorder<Value: Sendable> {
         // it was called from produced.
         let stack = IPStack()
         let recorder = CallRecorder<TCPConnection>()
-        await stack.onNewTCPConnection { connection in await recorder.record(connection) }
+        await stack.onNewTCPConnection { connection, _, _ in await recorder.record(connection) }
 
         let iss = try await completeInboundHandshake(on: stack)
         let connection = await recorder.values[0]

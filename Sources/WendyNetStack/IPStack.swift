@@ -160,7 +160,23 @@ public actor IPStack {
     /// directly, which this stack's own bridge task is already draining (see
     /// that property's doc comment on `TCPConnection`); use this stack's own
     /// `outboundPackets` for the connection's serialized, addressed bytes.
-    private var newTCPConnectionHandler: (@Sendable (TCPConnection) async -> Void)?
+    ///
+    /// It also receives the *destination* address and port the inbound SYN was
+    /// addressed to. `TCPConnection` deliberately has no IP-address identity of
+    /// its own (see its doc comments), so this handler is the only place a
+    /// caller can ever learn which endpoint a given connection was dialed to —
+    /// which is exactly what a relay policy needs (the mesh VIP identifying the
+    /// target device, and the service port on it). The *source* half of the
+    /// 4-tuple is deliberately not passed: it is this connection's own local
+    /// identity, of no use in deciding where to relay it.
+    private var newTCPConnectionHandler:
+        (
+            @Sendable (
+                _ connection: TCPConnection,
+                _ destinationAddress: (UInt8, UInt8, UInt8, UInt8),
+                _ destinationPort: UInt16
+            ) async -> Void
+        )?
 
     /// Installed via `onNewUDPDatagram(_:)`; fired once per inbound UDP
     /// datagram, since (unlike TCP) UDP has no connection state for this
@@ -210,7 +226,17 @@ public actor IPStack {
 
     /// Installs `handler`, replacing whatever handler (if any) was
     /// previously installed.
-    public func onNewTCPConnection(_ handler: @escaping @Sendable (TCPConnection) async -> Void) {
+    ///
+    /// `destinationAddress`/`destinationPort` are the endpoint the inbound SYN
+    /// was addressed to — see `newTCPConnectionHandler`'s doc comment for why
+    /// only that half of the 4-tuple is passed.
+    public func onNewTCPConnection(
+        _ handler: @escaping @Sendable (
+            _ connection: TCPConnection,
+            _ destinationAddress: (UInt8, UInt8, UInt8, UInt8),
+            _ destinationPort: UInt16
+        ) async -> Void
+    ) {
         newTCPConnectionHandler = handler
     }
 
@@ -371,7 +397,11 @@ public actor IPStack {
             }
 
             if let newTCPConnectionHandler {
-                await newTCPConnectionHandler(newConnection)
+                await newTCPConnectionHandler(
+                    newConnection,
+                    key.destinationAddress,
+                    key.destinationPort
+                )
             }
         } else {
             // No existing connection, and this isn't a SYN that could start
